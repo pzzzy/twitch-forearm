@@ -9,7 +9,7 @@ namespace forearm {
 template<class Lookup>
 unsigned collect_media(std::string_view message, MediaOccurrence* output, unsigned count,
                        unsigned capacity, Lookup lookup) {
-    capacity = std::min(capacity, 8u); count = std::min(count, capacity);
+    capacity = std::min(capacity, kMaxMediaOccurrences); count = std::min(count, capacity);
     if (!output || message.size() > 2048) return count;
     for (std::size_t offset = 0; offset < message.size() && count < capacity;) {
         MediaOccurrence emoji;

@@ -12,6 +12,10 @@ struct EmoteCacheStats {
     std::uint32_t failed = 0;
     std::uint32_t rejected = 0;
     std::uint32_t downloads = 0;
+    std::uint32_t transport_connections = 0, transport_reuses = 0, transport_closes = 0;
+    std::uint32_t last_open_ms = 0, max_open_ms = 0;
+    std::uint32_t last_download_ms = 0, max_download_ms = 0;
+    bool transport_retained = false;
     std::uint32_t bytes = 0;
     std::uint32_t decoded_bytes = 0;
     std::uint32_t generation = 0, evicted = 0, pinned = 0, lease_errors = 0;
@@ -41,10 +45,10 @@ EmoteCacheStats emote_cache_stats();
 void emote_cache_set_channel(const char* twitch_channel_id);
 // Nonblocking bounded enrichment for live events and explicitly synthetic USB
 // fixtures. Existing native Twitch spans win. No HTTP or long catalog lock.
-// Empty channel uses global catalog + emoji only. Returns total count <=8.
+// Empty channel uses the global catalog and emoji only.
 unsigned emote_cache_collect(const char* channel_id, const char* text,
                             forearm::MediaOccurrence* occurrences, unsigned count,
-                            unsigned capacity = 8);
+                            unsigned capacity = forearm::kMaxMediaOccurrences);
 // Explicit diagnostics: enqueue a copied PNG fixture through the same bounded
 // background decoder. Does not download, replace a ready asset, or imply a
 // successful CDN request. The caller may release its bytes after this returns.

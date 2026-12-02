@@ -2,15 +2,17 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "forearm/media.h"
 #include "forearm/moderation.h"
 
 struct _lv_font_t;
+constexpr std::size_t kAppUiMaxEmotes = forearm::kMaxMediaOccurrences;
 
 struct AppUiEmote {
     const char *id;
     const char *text; // Alt text remains in the original chat message.
     // Exact UTF-8 byte occurrence, validated against the retained message.
-    // Missing/invalid spans and occurrences beyond eight keep literal text.
+    // Missing/invalid spans and occurrences beyond the bound keep literal text.
     std::uint16_t byte_offset = 0;
     std::uint16_t byte_length = 0;
     bool position_valid = false;

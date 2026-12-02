@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include "app_ui.h"
 #include "board_display.h"
 #include "forearm_fonts.h"
@@ -33,6 +34,8 @@ uint32_t fixture_sequence;
 SemaphoreHandle_t usb_output_mutex;
 uint32_t usb_reply_errors;
 bool ui_preferences_saved = true;
+// Keep the enlarged media event on the UI owner's PSRAM, off the render stack.
+TwitchEvent *received_event;
 
 void preview_startup() {
     startup_animation_start(esp_timer_get_time()/1000);
@@ -398,6 +401,12 @@ void status(cJSON* response) {
     metric(cache,"requested",em.requested);metric(cache,"ready",em.ready);
     metric(cache,"failed",em.failed);metric(cache,"rejected",em.rejected);
     metric(cache,"downloads",em.downloads);metric(cache,"bytes",em.bytes);metric(cache,"decoded_bytes",em.decoded_bytes);
+    metric(cache,"transport_connections",em.transport_connections);
+    metric(cache,"transport_reuses",em.transport_reuses);
+    metric(cache,"transport_closes",em.transport_closes);
+    flag(cache,"transport_retained",em.transport_retained);
+    metric(cache,"last_open_ms",em.last_open_ms);metric(cache,"max_open_ms",em.max_open_ms);
+    metric(cache,"last_download_ms",em.last_download_ms);metric(cache,"max_download_ms",em.max_download_ms);
     metric(cache,"generation",em.generation);metric(cache,"evicted",em.evicted);metric(cache,"pinned",em.pinned);
     metric(cache,"lease_errors",em.lease_errors);metric(cache,"animated_ready",em.animated_ready);metric(cache,"animation_frames",em.animation_frames);metric(cache,"catalog_generation",em.catalog_generation);
     metric(cache,"catalog_retained",em.catalog_retained);
@@ -477,11 +486,12 @@ void command(char* input) {
         ok=app_ui_stats().demo && *text && strlen(text)<=2048;
         if (ok) {
             char id[48]; snprintf(id,sizeof(id),"fixture-%lu",static_cast<unsigned long>(++fixture_sequence));
-            AppUiEmote emotes[8]{}; unsigned count=0;
+            AppUiEmote emotes[kAppUiMaxEmotes]{};
+            unsigned count=0;
             auto array=cJSON_GetObjectItemCaseSensitive(request,"emotes");
             cJSON* item=nullptr;
             cJSON_ArrayForEach(item,array) {
-                if(count==8) break;
+                if (count == std::size(emotes)) break;
                 auto& emote=emotes[count++];
                 emote.id=str(item,"id");emote.text=str(item,"text");
                 const auto* offset=cJSON_GetObjectItemCaseSensitive(item,"byte_offset");
@@ -495,20 +505,32 @@ void command(char* input) {
                     emote.byte_offset=static_cast<uint16_t>(start);emote.byte_length=static_cast<uint16_t>(bytes);
                 }
             }
-            forearm::MediaOccurrence media[8]{};
+            forearm::MediaOccurrence *media = nullptr;
             if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(request,"enrich"))) {
-                for (unsigned i=0;i<count;++i) {
-                    snprintf(media[i].id,sizeof(media[i].id),"%s",emotes[i].id);
-                    snprintf(media[i].text,sizeof(media[i].text),"%s",emotes[i].text);
-                    media[i].byte_offset=emotes[i].byte_offset;media[i].byte_length=emotes[i].byte_length;
-                    media[i].position_valid=emotes[i].position_valid;
+                auto *memory = heap_caps_malloc(sizeof(*media) * std::size(emotes), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (memory) {
+                    media = static_cast<forearm::MediaOccurrence *>(memory);
+                    for (unsigned i=0;i<std::size(emotes);++i) new (media+i) forearm::MediaOccurrence();
+                    unsigned native_count = 0;
+                    for (unsigned i=0;i<count;++i) {
+                        auto &occurrence = media[native_count];
+                        if (!emotes[i].position_valid || strlen(emotes[i].id) >= sizeof(occurrence.id) ||
+                            strlen(emotes[i].text) >= sizeof(occurrence.text)) continue;
+                        snprintf(occurrence.id,sizeof(occurrence.id),"%s",emotes[i].id);
+                        snprintf(occurrence.text,sizeof(occurrence.text),"%s",emotes[i].text);
+                        occurrence.byte_offset=emotes[i].byte_offset;
+                        occurrence.byte_length=emotes[i].byte_length;
+                        occurrence.position_valid=true;
+                        ++native_count;
+                    }
+                    count=emote_cache_collect(str(request,"channel_id"),text,media,native_count,std::size(emotes));
+                    for (unsigned i=0;i<count;++i) emotes[i]={media[i].id,media[i].text,
+                        media[i].byte_offset,media[i].byte_length,media[i].position_valid};
                 }
-                count=emote_cache_collect(str(request,"channel_id"),text,media,count);
-                for (unsigned i=0;i<count;++i) emotes[i]={media[i].id,media[i].text,
-                    media[i].byte_offset,media[i].byte_length,media[i].position_valid};
             }
             ok=app_ui_append_emotes("demo",id,"fixture-viewer",*name?name:"layout_test",text,emotes,count,
                                     esp_timer_get_time()/1000,str(request,"user_login"));
+            heap_caps_free(media);
             if(ok)app_ui_set_message_badges("demo",id,str(request,"badges"),str(request,"color"));
         }
     }
@@ -586,7 +608,8 @@ void network_events() {
     }
     app_ui_set_read_only(fixture_mode || network.read_only);
     app_ui_set_moderation_capabilities(fixture_mode?forearm::ModerationCapabilities{}:twitch_moderation_capabilities());
-    TwitchEvent e;
+    if (!received_event) return;
+    auto &e = *received_event;
     for (unsigned i=0;i<12 && twitch_next_event(e);++i) {
         if (fixture_mode && e.kind != TwitchEventKind::ModerationResult) {
             if (e.kind==TwitchEventKind::Chat || e.kind==TwitchEventKind::DeleteMessage ||
@@ -620,8 +643,9 @@ void network_events() {
             case TwitchEventKind::Chat:
                 {
                     if (!*network.broadcaster_id || strcmp(e.channel_id, network.broadcaster_id)) break;
-                    app_ui_set_demo(false);AppUiEmote emotes[8]{};
-                    unsigned count=std::min<unsigned>(e.emote_count,8);
+                    app_ui_set_demo(false);
+                    AppUiEmote emotes[kAppUiMaxEmotes]{};
+                    const unsigned count=std::min<unsigned>(e.emote_count,std::size(emotes));
                     for(unsigned j=0;j<count;++j)emotes[j]={e.emotes[j].id,e.emotes[j].text,
                         e.emotes[j].byte_offset,e.emotes[j].byte_length,e.emotes[j].position_valid};
                     app_ui_append_emotes(e.channel_id,e.message_id,e.user_id,e.display_name,e.text,emotes,count,
@@ -656,6 +680,15 @@ bool submit_moderation(const forearm::ModerationRequest& request) {
 }
 }
 extern "C" void app_main() {
+    // A dense EventSub message contains hundreds of small JSON nodes. Use
+    // PSRAM first so parsing leaves internal heap available to Wi-Fi and DMA.
+    cJSON_Hooks json_hooks{};
+    json_hooks.malloc_fn = [](std::size_t size) -> void * {
+        if (auto *memory = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) return memory;
+        return std::malloc(size);
+    };
+    json_hooks.free_fn = std::free;
+    cJSON_InitHooks(&json_hooks);
     usb_serial_jtag_driver_config_t usb_config{4096,4096};
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb_config));
     usb_output_mutex=xSemaphoreCreateMutex();
@@ -672,7 +705,9 @@ extern "C" void app_main() {
     app_ui_set_login_callback(twitch_request_login); board_set_brightness(75);
     app_ui_set_moderation_login_callback(twitch_request_login);
     app_ui_set_moderation_callback(submit_moderation);
-    network_started=twitch_start();
+    auto *event_memory = heap_caps_malloc(sizeof(TwitchEvent), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (event_memory) received_event = new (event_memory) TwitchEvent();
+    network_started=received_event && twitch_start();
     load_ui_preferences();
     app_ui_set_scale_change_handler(save_ui_scale);
     app_ui_set_startup_preview_callback(preview_startup);

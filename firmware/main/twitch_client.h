@@ -29,7 +29,7 @@ struct TwitchEvent {
     char verification_url[512]{};
     char user_code[32]{};
     std::uint32_t login_generation = 0;
-    TwitchEmote emotes[8]{};
+    TwitchEmote emotes[forearm::kMaxMediaOccurrences]{};
     std::uint8_t emote_count = 0;
     bool connected = false;
     bool moderator = false;

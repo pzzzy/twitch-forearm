@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Request images as their emotes become visible and reduce the wait between downloads.
+- Render dense emote messages across wrapped lines, including repeated copies of the same asset.
+- Match cached sender labels to their current width when badges change.
+
 ## 0.6.0-beta.1 — hardware-beta candidate
 
 - Animated Twitch and configured-channel/global 7TV GIFs, with bounded decoding, frame storage and static poster fallback.

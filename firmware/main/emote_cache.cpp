@@ -1,4 +1,5 @@
 #include "emote_cache.h"
+#include "emote_transport_policy.h"
 #include "twitch_client.h"
 #include "forearm/seventv_catalog.h"
 #include "forearm/catalog_store.h"
@@ -61,8 +62,7 @@ std::uint8_t request_storage[kEntries];
 portMUX_TYPE cache_mux = portMUX_INITIALIZER_UNLOCKED;
 EmoteCacheStats statistics{};
 std::uint64_t use_stamp = 0;
-std::int64_t cdn_backoff_until_ms = 0;
-std::int64_t provider_backoff_until_ms[3]{};
+forearm::EmoteTransportPolicy transport_policy;
 unsigned provider(const char* id) { return !std::strncmp(id, "7tv:", 4) ? 1 : !std::strncmp(id, "emoji:", 6) ? 2 : 0; }
 constexpr unsigned kCatalogEntries = 512;
 struct Catalog {
@@ -88,6 +88,7 @@ struct Download {
     unsigned char* bytes = nullptr;
     std::size_t length = 0;
     bool okay = false;
+    bool deferred = false;
     unsigned retry_after_seconds = 0;
 };
 esp_err_t header_event(esp_http_client_event_t* event) {
@@ -98,54 +99,140 @@ esp_err_t header_event(esp_http_client_event_t* event) {
     }
     return ESP_OK;
 }
+
+// Only the asset worker touches this client. Catalog HTTP first closes it, so
+// no second asset/catalog TLS connection or client buffer is retained.
+struct AssetTransport {
+    esp_http_client_handle_t client = nullptr;
+    Download* response = nullptr;
+    bool server_close = false;
+    bool connected = false;
+} asset_transport;
+
+esp_err_t asset_event(esp_http_client_event_t* event) {
+    if (event->event_id == HTTP_EVENT_ON_CONNECTED) {
+        asset_transport.connected = true;
+        portENTER_CRITICAL(&cache_mux); ++statistics.transport_connections; portEXIT_CRITICAL(&cache_mux);
+    } else if (event->event_id == HTTP_EVENT_DISCONNECTED || event->event_id == HTTP_EVENT_ERROR) {
+        asset_transport.connected = false;
+    } else if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key &&
+               !strcasecmp(event->header_key, "Connection") && event->header_value &&
+               forearm::emote_connection_close(event->header_value)) {
+        asset_transport.server_close = true;
+    }
+    if (asset_transport.response) {
+        auto forwarded = *event;
+        forwarded.user_data = asset_transport.response;
+        return header_event(&forwarded);
+    }
+    return ESP_OK;
+}
+void close_asset_transport() {
+    if (asset_transport.client) {
+        esp_http_client_close(asset_transport.client);
+        esp_http_client_cleanup(asset_transport.client);
+        asset_transport.client = nullptr;
+        portENTER_CRITICAL(&cache_mux); ++statistics.transport_closes; portEXIT_CRITICAL(&cache_mux);
+    }
+    asset_transport.response = nullptr;
+    asset_transport.connected = false;
+    transport_policy.closed();
+    portENTER_CRITICAL(&cache_mux); statistics.transport_retained = false; portEXIT_CRITICAL(&cache_mux);
+}
+bool network_ready(const TwitchStatus& network) {
+    return network.wifi_connected && network.time_synchronized && !network.login_pending && !twitch_network_busy();
+}
 Download download(const char* id, bool animate = true) {
     Download result;
-    const auto deadline = now_ms() + 12000;
+    const auto started = now_ms();
+    const auto deadline = started + 12000;
     // Only an ASCII identifier is interpolated; origin/path/format/theme/size
     // are fixed. No credentials, arbitrary URLs or redirects are allowed.
     char url[256];
     if (!forearm::media_url(id, url, sizeof(url), animate)) return result;
-    esp_http_client_config_t config{};
-    config.url = url;
-    config.timeout_ms = 6000;
-    config.crt_bundle_attach = esp_crt_bundle_attach;
-    config.disable_auto_redirect = true;
-    config.buffer_size = 1024;
-    config.buffer_size_tx = 512;
-    config.event_handler = header_event;
-    config.user_data = &result;
-    config.user_agent = "ForearmChat/0.6";
-    auto client = esp_http_client_init(&config);
-    if (!client) return result;
-    if (esp_http_client_open(client, 0) == ESP_OK) {
+    const auto origin = provider(id);
+    // A stale keep-alive may fail before any HTTP response. One fresh GET is
+    // safe in that case, within the same total deadline; partial bodies and
+    // HTTP errors never receive an immediate retry.
+    for (unsigned attempt = 0; attempt < 2 && now_ms() < deadline; ++attempt) {
+        while (attempt && now_ms() < deadline && network_ready(twitch_status()) &&
+               !transport_policy.eligible(origin, now_ms(), true))
+            vTaskDelay(pdMS_TO_TICKS(forearm::EmoteTransportPolicy::kPollMs));
+        const bool ready = network_ready(twitch_status());
+        if (!ready || now_ms() >= deadline) {
+            result.deferred = !ready && attempt == 0;
+            close_asset_transport();
+            break;
+        }
+        const bool reused = asset_transport.client && transport_policy.can_reuse(origin, now_ms(), ready);
+        if (!reused) close_asset_transport();
+        if (!asset_transport.client) {
+            esp_http_client_config_t config{};
+            config.url = url;
+            config.timeout_ms = 6000;
+            config.crt_bundle_attach = esp_crt_bundle_attach;
+            config.disable_auto_redirect = true;
+            config.buffer_size = 1024;
+            config.buffer_size_tx = 512;
+            config.event_handler = asset_event;
+            config.user_agent = "ForearmChat/0.6";
+            asset_transport.client = esp_http_client_init(&config);
+            if (!asset_transport.client) break;
+        } else if (esp_http_client_set_url(asset_transport.client, url) != ESP_OK) {
+            close_asset_transport(); break;
+        }
+        auto client = asset_transport.client;
+        asset_transport.response = &result;
+        asset_transport.server_close = false;
+        transport_policy.started(now_ms());
         esp_http_client_set_timeout_ms(client, std::clamp<std::int64_t>(deadline - now_ms(), 1, 6000));
-        const auto content_length = esp_http_client_fetch_headers(client);
-        const auto status = esp_http_client_get_status_code(client);
-        portENTER_CRITICAL(&cache_mux); ++statistics.downloads; portEXIT_CRITICAL(&cache_mux);
-        if (status == 429) result.retry_after_seconds = std::max(result.retry_after_seconds, 60u);
-        if (status == 200 && content_length >= -1 && content_length <= static_cast<std::int64_t>(kSourceLimit)) {
-            result.bytes = static_cast<unsigned char*>(heap_caps_malloc(kSourceLimit, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-            if (result.bytes) {
-                bool complete = false;
-                while (result.length < kSourceLimit && now_ms() < deadline) {
-                    esp_http_client_set_timeout_ms(client, std::clamp<std::int64_t>(deadline - now_ms(), 1, 6000));
-                    const auto got = esp_http_client_read(client,
-                        reinterpret_cast<char*>(result.bytes + result.length),
-                        std::min<std::size_t>(1024, kSourceLimit - result.length));
-                    if (got < 0) break;
-                    if (got > 0) result.length += got;
-                    if (esp_http_client_is_complete_data_received(client)) { complete = true; break; }
-                    if (!got) break;
-                    // Yield between chunks. EventSub/auth use higher priority
-                    // on this core; touch/rendering have their own UI owner.
-                    vTaskDelay(pdMS_TO_TICKS(1));
+        const auto opening = now_ms();
+        const bool opened = esp_http_client_open(client, 0) == ESP_OK;
+        const auto open_ms = static_cast<std::uint32_t>(now_ms() - opening);
+        portENTER_CRITICAL(&cache_mux);
+        statistics.last_open_ms = open_ms;
+        statistics.max_open_ms = std::max(statistics.max_open_ms, open_ms);
+        if (reused && opened) ++statistics.transport_reuses;
+        portEXIT_CRITICAL(&cache_mux);
+        int status = -1;
+        if (opened) {
+            esp_http_client_set_timeout_ms(client, std::clamp<std::int64_t>(deadline - now_ms(), 1, 6000));
+            const auto content_length = esp_http_client_fetch_headers(client);
+            status = esp_http_client_get_status_code(client);
+            portENTER_CRITICAL(&cache_mux); ++statistics.downloads; portEXIT_CRITICAL(&cache_mux);
+            if (status == 429) result.retry_after_seconds = std::max(result.retry_after_seconds, 60u);
+            if (status == 200 && content_length >= -1 && content_length <= static_cast<std::int64_t>(kSourceLimit)) {
+                result.bytes = static_cast<unsigned char*>(heap_caps_malloc(kSourceLimit, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                if (result.bytes) {
+                    bool complete = false;
+                    while (result.length < kSourceLimit && now_ms() < deadline) {
+                        esp_http_client_set_timeout_ms(client, std::clamp<std::int64_t>(deadline - now_ms(), 1, 6000));
+                        const auto got = esp_http_client_read(client,
+                            reinterpret_cast<char*>(result.bytes + result.length),
+                            std::min<std::size_t>(1024, kSourceLimit - result.length));
+                        if (got < 0) break;
+                        if (got > 0) result.length += got;
+                        if (esp_http_client_is_complete_data_received(client)) { complete = true; break; }
+                        if (!got) break;
+                        // EventSub/auth have higher priority on this core.
+                        vTaskDelay(pdMS_TO_TICKS(1));
+                    }
+                    result.okay = complete && result.length >= 33 && now_ms() <= deadline;
                 }
-                result.okay = complete && result.length >= 33 && now_ms() <= deadline;
             }
         }
-        esp_http_client_close(client);
+        asset_transport.response = nullptr; // No callback can retain this stack object.
+        const bool reusable = result.okay && !result.retry_after_seconds &&
+            !asset_transport.server_close && asset_transport.connected;
+        transport_policy.completed(origin, now_ms(), reusable);
+        if (!reusable) close_asset_transport();
+        else { portENTER_CRITICAL(&cache_mux); statistics.transport_retained = true; portEXIT_CRITICAL(&cache_mux); }
+        if (result.okay || !reused || status > 0 || result.length || result.retry_after_seconds) break;
     }
-    esp_http_client_cleanup(client);
+    portENTER_CRITICAL(&cache_mux);
+    statistics.last_download_ms = static_cast<std::uint32_t>(now_ms() - started);
+    statistics.max_download_ms = std::max(statistics.max_download_ms, statistics.last_download_ms);
+    portEXIT_CRITICAL(&cache_mux);
     return result;
 }
 
@@ -343,6 +430,7 @@ void add_catalog_emote(void* context, const forearm::CatalogEmote& emote) {
 }
 
 bool fetch_catalog(Catalog& catalog, bool global, bool* has_channel_set = nullptr) {
+    close_asset_transport();
     if (has_channel_set) *has_channel_set = false;
     char url[128];
     if (global) std::strcpy(url, "https://7tv.io/v3/emote-sets/global");
@@ -473,20 +561,52 @@ void catalog_step(const TwitchStatus& network) {
     portEXIT_CRITICAL(&cache_mux);
 }
 
+// One bounded pass rotates blocked entries without sleeping behind each one.
+// A diagnostic seed or another provider can therefore bypass a rate-limited
+// item. UI arrivals cannot extend this pass indefinitely.
+bool take_request(std::uint8_t& slot, bool ready) {
+    if (xQueueReceive(requests, &slot, pdMS_TO_TICKS(forearm::EmoteTransportPolicy::kPollMs)) != pdTRUE) return false;
+    const auto count = std::min<unsigned>(kEntries, uxQueueMessagesWaiting(requests) + 1);
+    for (unsigned checked = 0; checked < count; ++checked) {
+        if (slot < kEntries) {
+            portENTER_CRITICAL(&cache_mux);
+            const auto& entry = entries[slot];
+            const bool waiting = entry.slot.state == State::Waiting;
+            const bool eligible = waiting && transport_policy.eligible(provider(entry.id), now_ms(), ready,
+                entry.seeded_png != nullptr);
+            portEXIT_CRITICAL(&cache_mux);
+            if (eligible) return true;
+            if (waiting && xQueueSend(requests, &slot, 0) != pdTRUE) {
+                portENTER_CRITICAL(&cache_mux);
+                entries[slot].slot.state = State::Failed;
+                entries[slot].slot.retry_at_ms = now_ms() + 1000;
+                ++statistics.rejected;
+                portEXIT_CRITICAL(&cache_mux);
+            }
+        }
+        if (checked + 1 == count || xQueueReceive(requests, &slot, 0) != pdTRUE) break;
+    }
+    vTaskDelay(pdMS_TO_TICKS(forearm::EmoteTransportPolicy::kPollMs));
+    return false;
+}
+
 void worker(void*) {
     portENTER_CRITICAL(&cache_mux); statistics.worker_running = true; portEXIT_CRITICAL(&cache_mux);
     std::int64_t next_catalog_turn_ms = 0;
     for (;;) {
         const auto stack_free = uxTaskGetStackHighWaterMark(nullptr);
         portENTER_CRITICAL(&cache_mux); statistics.worker_stack_free = stack_free; portEXIT_CRITICAL(&cache_mux);
+        const auto network = twitch_status();
+        const bool ready = network_ready(network);
+        if (transport_policy.must_close(now_ms(), ready)) close_asset_transport();
         // A busy asset queue must not starve the first catalog or its refresh.
         // One bounded HTTP phase per turn leaves asset work between phases.
         if (now_ms() >= next_catalog_turn_ms) {
-            catalog_step(twitch_status());
+            catalog_step(network);
             next_catalog_turn_ms = now_ms() + 2000;
         }
         std::uint8_t slot = 0;
-        if (xQueueReceive(requests, &slot, pdMS_TO_TICKS(200)) != pdTRUE || slot >= kEntries) {
+        if (!take_request(slot, network_ready(twitch_status()))) {
             // Retry recent demand even if chat is quiet. UI keeps viewport
             // demand alive; old offscreen messages cannot monopolize retries.
             int retry = -1;
@@ -514,50 +634,64 @@ void worker(void*) {
         const bool waiting = entry.slot.state == State::Waiting;
         portEXIT_CRITICAL(&cache_mux);
         if (!waiting) continue;
-        // Keep the ID queued during radio setup. This does not spend retries or
-        // start a TLS handshake before Wi-Fi and certificate time are ready.
-        portENTER_CRITICAL(&cache_mux); const bool has_seed = entry.seeded_png != nullptr; portEXIT_CRITICAL(&cache_mux);
-        const auto network = twitch_status();
-        if (!has_seed && (!network.wifi_connected || !network.time_synchronized || network.login_pending ||
-                         twitch_network_busy() || now_ms() < cdn_backoff_until_ms ||
-                         now_ms() < provider_backoff_until_ms[provider(entry.id)])) {
-            // Requeue instead of retaining one blocked item: an offline seed
-            // behind it must still be able to exercise the hardware decoder.
-            xQueueSend(requests, &slot, 0);
-            vTaskDelay(pdMS_TO_TICKS(100));
-            continue;
-        }
         Download source;
+        char asset_id[forearm::kMediaIdBytes];
         portENTER_CRITICAL(&cache_mux);
         entry.slot.state = State::Downloading;
-        if (entry.slot.attempts < 3) ++entry.slot.attempts;
+        std::memcpy(asset_id, entry.id, sizeof(asset_id));
         source.bytes = entry.seeded_png; source.length = entry.seeded_bytes;
         entry.seeded_png = nullptr; entry.seeded_bytes = 0;
         portEXIT_CRITICAL(&cache_mux);
-        if (source.bytes) source.okay = true;
-        else source = download(entry.id);
+        const bool has_seed = source.bytes != nullptr;
+        if (has_seed) source.okay = true;
+        else source = download(asset_id);
+        // Twitch may start work between dequeue and the HTTP start. Requeue
+        // without charging a failure or the asset's long retry backoff.
+        if (source.deferred) {
+            portENTER_CRITICAL(&cache_mux);
+            entry.slot.state = State::Waiting;
+            portEXIT_CRITICAL(&cache_mux);
+            if (xQueueSend(requests, &slot, 0) != pdTRUE) {
+                portENTER_CRITICAL(&cache_mux);
+                entry.slot.state = State::Failed;
+                entry.slot.retry_at_ms = now_ms() + forearm::EmoteTransportPolicy::kPollMs;
+                ++statistics.rejected;
+                portEXIT_CRITICAL(&cache_mux);
+            }
+            continue;
+        }
+        portENTER_CRITICAL(&cache_mux);
+        if (entry.slot.attempts < 3) ++entry.slot.attempts;
+        portEXIT_CRITICAL(&cache_mux);
         bool okay = decode(entry, source);
         heap_caps_free(source.bytes);
-        const bool supports_poster = provider(entry.id) == 0 ||
-            (provider(entry.id) == 1 && std::strstr(entry.id, ":a"));
+        if (!okay && !has_seed) close_asset_transport();
+        const auto origin = provider(asset_id);
+        const bool supports_poster = origin == 0 || (origin == 1 && std::strstr(asset_id, ":a"));
         if (!okay && !has_seed && supports_poster && !source.retry_after_seconds) {
-            // Bound animation failures to a static fallback, respecting CDN pacing.
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            auto poster = download(entry.id, false);
-            okay = decode_png(entry, poster);
-            source.retry_after_seconds = poster.retry_after_seconds;
-            heap_caps_free(poster.bytes);
+            // A failed animation gets one static fallback. Poll priority while
+            // waiting for the same start-spacing rule used by queued assets.
+            while (network_ready(twitch_status()) &&
+                   !transport_policy.eligible(origin, now_ms(), true))
+                vTaskDelay(pdMS_TO_TICKS(forearm::EmoteTransportPolicy::kPollMs));
+            if (network_ready(twitch_status())) {
+                auto poster = download(asset_id, false);
+                okay = decode_png(entry, poster);
+                source.retry_after_seconds = poster.retry_after_seconds;
+                heap_caps_free(poster.bytes);
+                if (!okay) close_asset_transport();
+            }
         }
         if (!okay) {
-            if (source.retry_after_seconds) provider_backoff_until_ms[provider(entry.id)] = now_ms() + source.retry_after_seconds * 1000LL;
             portENTER_CRITICAL(&cache_mux);
             entry.slot.retry_at_ms = now_ms() + forearm::media_cache_retry_delay(entry.slot.attempts);
             entry.slot.state = State::Failed;
             ++statistics.failed;
             portEXIT_CRITICAL(&cache_mux);
         }
-        // Never start a stream of downloads faster than one per second.
-        cdn_backoff_until_ms = std::max(cdn_backoff_until_ms, now_ms() + 1000);
+        if (source.retry_after_seconds) transport_policy.rate_limited(origin, now_ms(), source.retry_after_seconds);
+        // Seeds spend no network pacing budget. Real requests were paced at
+        // their start, so decode time and TLS setup do not add a second delay.
     }
 }
 } // namespace
@@ -727,7 +861,8 @@ void emote_cache_set_channel(const char* channel) {
 }
 unsigned emote_cache_collect(const char* channel, const char* text,
                             forearm::MediaOccurrence* output, unsigned count, unsigned capacity) {
-    capacity = std::min(capacity, 8u); count = std::min(count, capacity);
+    capacity = std::min(capacity, forearm::kMaxMediaOccurrences);
+    count = std::min(count, capacity);
     if (!text || !output || count >= capacity) return count;
     const std::string_view message(text);
     if (message.size() > 2048) return count;

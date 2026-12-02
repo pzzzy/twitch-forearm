@@ -8,6 +8,10 @@
 
 namespace forearm {
 constexpr std::size_t kMediaIdBytes = 129;
+// Shared bounded occurrence budget for parsing, transport, enrichment and UI.
+// Occurrences are positional: repeated uses of one emote each need a slot.
+constexpr unsigned kMaxMediaOccurrences = 80;
+static_assert(kMaxMediaOccurrences <= 255, "Transport occurrence count is uint8_t");
 struct MediaOccurrence {
     char id[kMediaIdBytes]{};
     char text[65]{};
