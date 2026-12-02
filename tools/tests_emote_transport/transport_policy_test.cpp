@@ -66,6 +66,12 @@ int main() {
     CHECK(!policy.can_reuse(1, 1600, true));
     CHECK(policy.must_close(1600, true));
     CHECK(policy.must_close(1100, false));
+    CHECK(!policy.catalog_turn_due(1100, 1000, true));
+    CHECK(policy.catalog_turn_due(1100, 1000, false)); // No burst to protect.
+    CHECK(policy.catalog_turn_due(1600, 1000, true)); // Retention expired.
+    policy.completed(1, 2990, true);
+    CHECK(!policy.catalog_turn_due(2999, 1000, true));
+    CHECK(policy.catalog_turn_due(3000, 1000, true)); // Even a busy CDN must yield.
     policy.closed();
     CHECK(!policy.can_reuse(1, 1100, true));
     CHECK(!policy.must_close(1100, false));

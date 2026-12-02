@@ -601,7 +601,7 @@ void worker(void*) {
         if (transport_policy.must_close(now_ms(), ready)) close_asset_transport();
         // A busy asset queue must not starve the first catalog or its refresh.
         // One bounded HTTP phase per turn leaves asset work between phases.
-        if (now_ms() >= next_catalog_turn_ms) {
+        if (transport_policy.catalog_turn_due(now_ms(), next_catalog_turn_ms, uxQueueMessagesWaiting(requests) != 0)) {
             catalog_step(network);
             next_catalog_turn_ms = now_ms() + 2000;
         }

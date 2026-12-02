@@ -31,6 +31,7 @@ class EmoteTransportPolicy {
 public:
     static constexpr std::int64_t kStartSpacingMs = 250;
     static constexpr std::int64_t kIdleRetentionMs = 500;
+    static constexpr std::int64_t kCatalogBurstGraceMs = 2000;
     static constexpr unsigned kPollMs = 50;
     static constexpr unsigned kProviders = 3;
 
@@ -53,6 +54,13 @@ public:
     }
     bool must_close(std::int64_t now, bool network_ready) const {
         return retained_provider_ >= 0 && (!network_ready || now >= idle_until_ms_);
+    }
+    bool catalog_turn_due(std::int64_t now, std::int64_t scheduled, bool requests_waiting) const {
+        if (now < scheduled) return false;
+        // Let a warm CDN burst finish before a potentially slow catalog fetch,
+        // with a bounded grace period for refreshing channel aliases.
+        return !requests_waiting || retained_provider_ < 0 || now >= idle_until_ms_ ||
+            now - scheduled >= kCatalogBurstGraceMs;
     }
     bool can_reuse(unsigned provider, std::int64_t now, bool network_ready) const {
         return provider < kProviders && retained_provider_ == static_cast<int>(provider) &&
