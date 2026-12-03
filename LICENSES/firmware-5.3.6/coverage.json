@@ -627,8 +627,17 @@
       ],
       "basis": "Original project code under root license; explicit font/panel SPDX takes precedence"
     },
+    "project/firmware/main/catalog_gzip.h": {
+      "sha256": "4e9c6896e8928dd390af8c06a7f14464a4e8a50859e6d4a67447e0e63a4c08be",
+      "license": "Apache-2.0",
+      "license_files": [
+        "LICENSES/Apache-2.0.txt",
+        "LICENSES/firmware-5.3.6/linked-source-notices.txt"
+      ],
+      "basis": "Original project code under root license; explicit font/panel SPDX takes precedence"
+    },
     "project/firmware/main/emote_cache.cpp": {
-      "sha256": "7e8b6f5536096e63022702b86ea1864c2527cc4b40078b876b1468db5fca2d8d",
+      "sha256": "858ae5cca540a35d6ab3f12e6e6e8a14911cf700522244c439c724ed451e8a6b",
       "license": "Apache-2.0",
       "license_files": [
         "LICENSES/Apache-2.0.txt",
@@ -637,7 +646,7 @@
       "basis": "Original project code under root license; explicit font/panel SPDX takes precedence"
     },
     "project/firmware/main/emote_cache.h": {
-      "sha256": "676721f67d2f226a1f42da57a020384baa1a7fd35a890b0a4e0d32a9c421bc93",
+      "sha256": "8f01cd474785385f7b020d26b05826bef2cb8363ced0cd9728fecf0bf3a5985f",
       "license": "Apache-2.0",
       "license_files": [
         "LICENSES/Apache-2.0.txt",
@@ -664,7 +673,7 @@
       "basis": "Original project code under root license; explicit font/panel SPDX takes precedence"
     },
     "project/firmware/main/main.cpp": {
-      "sha256": "b74cae6d06258fe936f9267659677446d936d7c27eb4909b0fb56bdd852d64cd",
+      "sha256": "04bfbddcc2c9ce58413f4b3ec67e7ab1cb6b7733e48c95a4ed9c3651d4ce80ab",
       "license": "Apache-2.0",
       "license_files": [
         "LICENSES/Apache-2.0.txt",

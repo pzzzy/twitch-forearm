@@ -167,7 +167,12 @@ verified CDN. Keep the bounds, PNG signature/IHDR checks, metadata restrictions
 and fixed origins. Static 7TV poster/Twemoji PNG paths use that bounded decoder and receive no Twitch credentials. Twitch default-format and animated 7TV paths can instead return GIFs to the original bounded project decoder. The reusable LRU holds
 visible image leases through LVGL source detachment and decoder invalidation;
 only unpinned entries retire. Catalog parsing remains bounded to 512 aliases
-and 4 MiB, with immutable snapshots while readers use them. Host lifecycle tests
+and 4 MiB, with immutable snapshots while readers use them. The gzip catalog
+path reuses the linked LodePNG DEFLATE decoder. Its envelope validates header
+bounds and advertised size before decoding (256 KiB compressed, 1 MiB accepted
+output), then checks actual size, CRC32 and JSON completion. LodePNG does not
+expose a consumed-input count. Only the decoded JSON is published. The ESP32-S3
+ROM inflater is unused by this path. Host lifecycle tests
 cover retirement and readiness/acquire races; they do not prove decoder safety.
 The 0.6 animation review covers the original GIF87a/89a parser: at most 128 KiB source, 128×128 pixels, 512 source frames, bounded LZW dictionary/stack and expansion work, and a 30-second duration limit in the cache adapter. Decoded animation frames are immutable under the original image lease; at most 32 stored frames / 96 KiB per animation share the 1 MiB pixel budget. Input buffers and the decode workspace live outside task stacks. Resize height strictly decreases until its budget fits, including 1×128 inputs; exhaustive width/height/frame cases check termination and byte bounds. The SDK's unbounded-data LVGL GIF decoder is not used for CDN payloads. Truncation and mutation checks run under ASan/UBSan, and independent compositing comparisons cover palettes, partial frames, transparency and disposal. These tests and bounds reduce exposure rather than proving correctness. Role icons are original vector code with bounded immutable runtime atlases (at most 50 KiB), not externally decoded artwork.
 

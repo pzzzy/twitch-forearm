@@ -1,4 +1,5 @@
 #include "emote_cache.h"
+#include "catalog_gzip.h"
 #include "emote_transport_policy.h"
 #include "twitch_client.h"
 #include "forearm/seventv_catalog.h"
@@ -38,6 +39,10 @@ namespace {
 constexpr unsigned kEntries = 64;
 constexpr std::size_t kSourceLimit = 131072;
 constexpr unsigned kDimensionLimit = 128;
+// The room catalog can exceed 500 KiB. Allow time for both TLS setup and its
+// bounded body transfer, including when the Wi-Fi receive window is small.
+constexpr std::int64_t kCatalogTransferBudgetMs = 25000;
+constexpr std::size_t kIdentityCatalogLimit = 4 * 1024 * 1024;
 constexpr std::uint32_t kPixelBudget = 1024 * 1024;
 static_assert(kPixelBudget == EmoteCacheStats{}.decoded_budget_bytes, "Report the actual decoded-pixel cap");
 using State = forearm::MediaCacheState;
@@ -86,18 +91,25 @@ bool valid_id(const char* id) {
     char url[256];
     return id && std::strlen(id) < forearm::kMediaIdBytes && forearm::media_url(id, url, sizeof(url));
 }
+enum class ContentEncoding { Unspecified, Identity, Gzip, Unsupported };
 struct Download {
     unsigned char* bytes = nullptr;
     std::size_t length = 0;
     bool okay = false;
     bool deferred = false;
     unsigned retry_after_seconds = 0;
+    ContentEncoding encoding = ContentEncoding::Unspecified;
 };
 esp_err_t header_event(esp_http_client_event_t* event) {
+    if (event->event_id != HTTP_EVENT_ON_HEADER || !event->header_key || !event->header_value) return ESP_OK;
     auto* response = static_cast<Download*>(event->user_data);
-    if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value &&
-        !strcasecmp(event->header_key, "Retry-After")) {
+    if (!strcasecmp(event->header_key, "Retry-After")) {
         response->retry_after_seconds = std::clamp(std::atoi(event->header_value), 1, 600);
+    } else if (!strcasecmp(event->header_key, "Content-Encoding")) {
+        if (response->encoding != ContentEncoding::Unspecified) response->encoding = ContentEncoding::Unsupported;
+        else if (!strcasecmp(event->header_value, "gzip")) response->encoding = ContentEncoding::Gzip;
+        else if (!strcasecmp(event->header_value, "identity")) response->encoding = ContentEncoding::Identity;
+        else response->encoding = ContentEncoding::Unsupported;
     }
     return ESP_OK;
 }
@@ -441,12 +453,40 @@ void add_catalog_emote(void* context, const forearm::CatalogEmote& emote) {
     if (!forearm::catalog_add(catalog.items, catalog.count, kCatalogEntries, emote)) ++catalog.skipped;
 }
 
+bool parse_compressed_catalog(const unsigned char* compressed, std::size_t bytes,
+                              forearm::SevenTvCatalogReader& parser, std::uint32_t& expanded_bytes) {
+    forearm::CatalogGzipEnvelope envelope{};
+    if (!forearm::parse_catalog_gzip(compressed, bytes, envelope) || !envelope.decoded_size) return false;
+    LodePNGDecompressSettings settings = lodepng_default_decompress_settings;
+    settings.max_output_size = envelope.decoded_size;
+    unsigned char* decoded = nullptr;
+    std::size_t size = 0;
+    const auto error = lodepng_inflate(&decoded, &size, envelope.deflate, envelope.deflate_size, &settings);
+    expanded_bytes = size;
+    const bool okay = !error && decoded && size == envelope.decoded_size &&
+                      forearm::verify_catalog_gzip(envelope, decoded, size, lodepng_crc32(decoded, size)) &&
+                      parser.feed(reinterpret_cast<const char*>(decoded), size);
+    lv_mem_free(decoded);
+    return okay;
+}
+
 bool fetch_catalog(Catalog& catalog, bool global, bool* has_channel_set = nullptr) {
     close_asset_transport();
+    // If a provider's compressed representation exceeds the decode allocation
+    // bounds, its later attempts can still use the streaming identity path.
+    static bool global_identity = false, room_identity = false;
+    static char identity_room[sizeof(catalog.channel)]{};
+    if (!global && std::strcmp(identity_room, catalog.channel)) {
+        std::strcpy(identity_room, catalog.channel);
+        room_identity = false;
+    }
+    bool& prefer_identity = global ? global_identity : room_identity;
     const auto started = now_ms();
-    const auto deadline = started + 15000;
+    const auto deadline = started + kCatalogTransferBudgetMs;
     struct Activity {
         std::int64_t started;
+        std::uint32_t received = 0, expanded = 0;
+        bool gzip = false, okay = false;
         explicit Activity(std::int64_t now) : started(now) {
             portENTER_CRITICAL(&cache_mux); statistics.catalog_active = true; portEXIT_CRITICAL(&cache_mux);
         }
@@ -456,6 +496,9 @@ bool fetch_catalog(Catalog& catalog, bool global, bool* has_channel_set = nullpt
             statistics.catalog_active = false;
             statistics.last_catalog_ms = elapsed;
             statistics.max_catalog_ms = std::max(statistics.max_catalog_ms, elapsed);
+            statistics.last_catalog_wire_bytes = received;
+            statistics.last_catalog_json_bytes = expanded;
+            if (gzip && okay) ++statistics.catalog_gzip_successes;
             portEXIT_CRITICAL(&cache_mux);
         }
     } activity(started);
@@ -470,25 +513,53 @@ bool fetch_catalog(Catalog& catalog, bool global, bool* has_channel_set = nullpt
     config.event_handler = header_event; config.user_data = &headers; config.user_agent = "ForearmChat/0.6";
     auto client = esp_http_client_init(&config);
     if (!client) return false;
+    esp_http_client_set_header(client, "Accept-Encoding", prefer_identity ? "identity" : "gzip");
     bool okay = false;
     portENTER_CRITICAL(&cache_mux); ++statistics.catalog_fetches; portEXIT_CRITICAL(&cache_mux);
     if (esp_http_client_open(client, 0) == ESP_OK && now_ms() < deadline) {
         esp_http_client_set_timeout_ms(client, std::clamp<std::int64_t>(deadline - now_ms(), 1, 4000));
         const auto content_length = esp_http_client_fetch_headers(client);
         const auto status = esp_http_client_get_status_code(client);
+        const bool gzip = headers.encoding == ContentEncoding::Gzip;
+        const auto wire_limit = gzip ? forearm::kCatalogGzipMaxCompressed : kIdentityCatalogLimit;
+        activity.gzip = gzip;
         if (!global && status == 404 && now_ms() < deadline) okay = true; // No 7TV account: globals still work.
-        if (status == 200 && content_length >= -1 && content_length <= 4 * 1024 * 1024 && now_ms() < deadline) {
+        if (status == 200 && (headers.encoding == ContentEncoding::Unsupported ||
+                              content_length > static_cast<std::int64_t>(wire_limit)))
+            prefer_identity = true;
+        if (status == 200 && headers.encoding != ContentEncoding::Unsupported && content_length >= -1 &&
+            content_length <= static_cast<std::int64_t>(wire_limit) && now_ms() < deadline) {
             forearm::SevenTvCatalogReader parser(add_catalog_emote, &catalog, global);
-            char chunk[1024]; bool complete = false, valid = true;
+            const auto capacity = content_length > 0 ? static_cast<std::size_t>(content_length) : wire_limit;
+            auto* compressed = gzip ? static_cast<unsigned char*>(heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) : nullptr;
+            char chunk[1024];
+            bool complete = false, valid = !gzip || compressed;
+            if (!valid) prefer_identity = true;
             while (valid && now_ms() < deadline) {
                 esp_http_client_set_timeout_ms(client, std::clamp<std::int64_t>(deadline - now_ms(), 1, 4000));
                 const auto got = esp_http_client_read(client, chunk, sizeof(chunk));
                 if (got < 0) break;
-                if (got > 0) valid = parser.feed(chunk, got);
+                if (got > 0) {
+                    const auto offset = activity.received;
+                    activity.received += got;
+                    if (gzip) {
+                        valid = activity.received <= capacity;
+                        if (valid) std::memcpy(compressed + offset, chunk, got);
+                        else prefer_identity = true;
+                    } else {
+                        activity.expanded = activity.received;
+                        valid = parser.feed(chunk, got);
+                    }
+                }
                 if (esp_http_client_is_complete_data_received(client)) { complete = true; break; }
                 if (!got) break;
                 vTaskDelay(pdMS_TO_TICKS(1));
             }
+            if (gzip && complete && valid) {
+                valid = parse_compressed_catalog(compressed, activity.received, parser, activity.expanded);
+                if (!valid) prefer_identity = true;
+            }
+            heap_caps_free(compressed);
             okay = complete && valid && now_ms() <= deadline && parser.finish();
             if (okay && has_channel_set) *has_channel_set = parser.has_channel_set();
         }
@@ -497,6 +568,7 @@ bool fetch_catalog(Catalog& catalog, bool global, bool* has_channel_set = nullpt
         esp_http_client_close(client);
     }
     esp_http_client_cleanup(client);
+    activity.okay = okay;
     if (!okay) { portENTER_CRITICAL(&cache_mux); ++statistics.catalog_failures; portEXIT_CRITICAL(&cache_mux); }
     return okay;
 }

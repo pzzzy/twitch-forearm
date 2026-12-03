@@ -27,6 +27,7 @@ struct EmoteCacheStats {
     std::uint32_t catalog_fetches = 0, catalog_failures = 0, catalog_truncated = 0;
     std::uint32_t catalog_retry_delay_ms = 0, catalog_consecutive_failures = 0;
     std::uint32_t last_catalog_ms = 0, max_catalog_ms = 0;
+    std::uint32_t last_catalog_wire_bytes = 0, last_catalog_json_bytes = 0, catalog_gzip_successes = 0;
     bool catalog_active = false;
     bool catalog_ready = false, catalog_channel_matched = false;
 };

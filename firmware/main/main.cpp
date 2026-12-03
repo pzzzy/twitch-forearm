@@ -416,6 +416,9 @@ void status(cJSON* response) {
     metric(cache,"catalog_failures",em.catalog_failures);metric(cache,"catalog_truncated",em.catalog_truncated);
     flag(cache,"catalog_active",em.catalog_active);
     metric(cache,"last_catalog_ms",em.last_catalog_ms);metric(cache,"max_catalog_ms",em.max_catalog_ms);
+    metric(cache,"last_catalog_wire_bytes",em.last_catalog_wire_bytes);
+    metric(cache,"last_catalog_json_bytes",em.last_catalog_json_bytes);
+    metric(cache,"catalog_gzip_successes",em.catalog_gzip_successes);
     metric(cache,"catalog_retry_delay_ms",em.catalog_retry_delay_ms);
     metric(cache,"catalog_consecutive_failures",em.catalog_consecutive_failures);
     flag(cache,"catalog_ready",em.catalog_ready);flag(cache,"catalog_channel_matched",em.catalog_channel_matched);
