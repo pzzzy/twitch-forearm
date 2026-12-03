@@ -41,8 +41,7 @@ int main() {
     final.consume(std::string_view(fits.data(), 2043));
     const auto exact = final.consume("Kappa");
     CHECK(final.complete() && exact.position_valid && exact.byte_offset == 2043 && exact.byte_length == 5);
-    // More than eight occurrences are still walked to verify complete text;
-    // metadata callers cap retained occurrences and leave the rest literal.
+    // More than eight occurrences are walked to verify complete text.
     std::string many;
     for (unsigned i=0;i<12;++i) many += "Kappa ";
     forearm::MessageFragmentCursor long_run(many, many.size());
@@ -52,5 +51,36 @@ int main() {
         long_run.consume(" ");
     }
     CHECK(long_run.complete());
+
+    // Positional metadata retains repeated native emotes all the way to the
+    // shared cap. Additional fragments are still consumed/validated; they
+    // remain literal without indexing past the bounded output.
+    forearm::MediaOccurrence occurrences[forearm::kMaxMediaOccurrences]{};
+    std::string dense;
+    for (unsigned i = 0; i < forearm::kMaxMediaOccurrences + 3; ++i) dense += "Kappa ";
+    forearm::MessageFragmentCursor dense_cursor(dense, dense.size());
+    unsigned count = 0;
+    for (unsigned i = 0; i < forearm::kMaxMediaOccurrences + 3; ++i) {
+        const auto range = dense_cursor.consume("Kappa");
+        const auto accepted = forearm::append_native_emote(dense, "25", "Kappa", range, occurrences, count);
+        CHECK(accepted == (i < forearm::kMaxMediaOccurrences));
+        dense_cursor.consume(" ");
+    }
+    CHECK(dense_cursor.complete() && count == forearm::kMaxMediaOccurrences);
+    for (unsigned i = 0; i < count; ++i) {
+        CHECK(occurrences[i].byte_offset == i * 6 && occurrences[i].byte_length == 5);
+        CHECK(std::string_view(occurrences[i].id) == "25");
+    }
+    // Invalid metadata must not starve later valid native spans.
+    count = 0;
+    const forearm::FragmentByteRange valid{6, 5, true}, invalid{0, 5, false};
+    CHECK(!forearm::append_native_emote(text, "25", "Kappa", invalid, occurrences, count));
+    CHECK(!forearm::append_native_emote(text, "https://invalid", "Kappa", valid, occurrences, count));
+    CHECK(!forearm::append_native_emote(text, std::string(65, 'x'), "Kappa", valid, occurrences, count));
+    CHECK(!forearm::append_native_emote(text, "25", "other", valid, occurrences, count));
+    CHECK(count == 0);
+    CHECK(forearm::append_native_emote(text, "25", "Kappa", valid, occurrences, count));
+    CHECK(!forearm::append_native_emote(text, "25", "Kappa", valid, occurrences, count));
+    CHECK(count == 1); // Reject overlap without consuming another slot.
     std::cout << "Exact UTF-8 emote fragment occurrence metadata passed\n";
 }

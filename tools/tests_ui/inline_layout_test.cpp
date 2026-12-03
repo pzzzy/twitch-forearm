@@ -124,7 +124,7 @@ int main() {
     assert(app_ui_stats().read_only);
 
     // Pending assets reserve a blank slot without flashing the trigger text. Arrival
-    // invalidates an already built sprite even when the row height is unchanged.
+    // fills the slot without rebuilding an unchanged text sprite or row layout.
     auto id = fresh("viewer_name_", "Kappa");
     const AppUiEmote first{"25", "Kappa", 0, 5, true}; emotes(id, &first, 1);
     auto *row = author_row("viewer_name_"); auto body = bounds(lv_obj_get_child(row, 1));
@@ -134,7 +134,7 @@ int main() {
     const auto builds = app_ui_stats().sprite_cache_builds;
     asset_ready = true; pump(128);
     auto loaded = capture();
-    assert(app_ui_stats().visible_emote_images == 1 && app_ui_stats().sprite_cache_builds > builds);
+    assert(app_ui_stats().visible_emote_images == 1 && app_ui_stats().sprite_cache_builds == builds);
     assert(ink(loaded, {55, body.y1, 100, body.y2}) == 0); // No duplicate Kappa text or strip.
     std::vector<lv_obj_t *> visible; images(row, visible); assert(visible.size() == 1);
     auto image = bounds(visible[0]); assert(image.x1 == body.x1 && image.y1 >= body.y1 && image.y1 <= body.y1 + 2);
@@ -176,8 +176,8 @@ int main() {
     row = author_row("viewer_name_"); body = bounds(lv_obj_get_child(row, 1));
     assert(!app_ui_stats().visible_emote_images && ink(capture(), body) > 0);
 
-    // Bound the pool at eight actual occurrences in a full 500-character line;
-    // remaining occurrences retain their normal text fallback.
+    // The common image-object pool stays at eight. A ninth occurrence uses the
+    // direct-drawn overflow path while ordinary words still retain their text.
     std::string maximum;
     for (unsigned i = 0; i < 83; ++i) maximum += "Kappa ";
     maximum += "ok"; assert(maximum.size() == 500);
@@ -187,6 +187,7 @@ int main() {
     emotes(id, many.data(), many.size()); app_ui_scroll(-100000); pump(128);
     visible.clear(); images(author_row("viewer_name_"), visible);
     assert(visible.size() == 8 && app_ui_stats().sprite_cache_bytes <= 2U * 1024 * 1024);
+    assert(app_ui_stats().visible_emote_images == many.size());
     assert(app_ui_stats().history_height > 480);
     app_ui_scroll(200); pump(64); assert(app_ui_stats().paused);
     std::string unicode_maximum;
@@ -288,18 +289,23 @@ int main() {
     }
     app_ui_set_ui_scale(100);pump(128);
     // Unknown channel badge sets remain a visible medal, never a blank tile.
+    const auto before_badge_width_change=app_ui_stats().author_cache_builds;
     app_ui_set_message_badges("100",id.c_str(),"[channel-badge 1] ","#54D6C7");pump(64);
+    assert(app_ui_stats().author_cache_builds>before_badge_width_change);
     name=compact_label(lv_scr_act(),"badge_viewer_");assert(name);
     const auto unknown_area=bounds(lv_obj_get_child(lv_obj_get_parent(name),2));const auto unknown_pixels=capture();
     unsigned white=0;for(int y=unknown_area.y1;y<=unknown_area.y2;++y)for(int x=unknown_area.x1;x<=unknown_area.x2;++x)
         white+=unknown_pixels[y*320+x].full==lv_color_hex(0xFFFFFF).full;
     assert(white>0);
+    app_ui_set_author_cache(false);pump(64);const auto native_unknown=capture();
+    assert(!std::memcmp(unknown_pixels.data(),native_unknown.data(),sizeof(unknown_pixels)));
+    app_ui_set_author_cache(true);pump(64);
     alternate=asset;alternate.data=alternate_pixels.data();
     for(unsigned i=0;i<25*28;++i){alternate_pixels[i*3]=0;alternate_pixels[i*3+1]=0xf8;alternate_pixels[i*3+2]=255;}
     const auto animation_before=capture();const auto state_before=app_ui_stats();alternate_frame=true;pump(128);const auto animation_after=capture();
     assert(std::memcmp(animation_before.data(),animation_after.data(),sizeof(animation_after)));
     assert(app_ui_stats().appended==state_before.appended && app_ui_stats().history_height==state_before.history_height);
-    std::puts("Inline/layout pixels passed: pending slots, animated frames, badge icons and name colors, literal fallback, arrival sprite invalidation, no duplicate/global replacement, exact UTF-8 spans, repeated and bounded8 emotes, reserved-marker collision, paused reflow anchors, one-line ellipsized headers and full25-character modal names, ASCII20/Unicode24, exact login fallback pixels and52px translucent pause.");
+    std::puts("Inline/layout pixels passed: stable pending slots, animated frames, badge icons and name colors, literal fallback, no duplicate/global replacement, exact UTF-8 spans, bounded common image objects plus overflow, reserved-marker collision, paused reflow anchors, one-line ellipsized headers and full25-character modal names, ASCII20/Unicode24, exact login fallback pixels and52px translucent pause.");
 }
 
 const lv_img_dsc_t* emote_cache_frame(const lv_img_dsc_t* image, std::uint32_t) { return alternate_frame ? &alternate : image; }

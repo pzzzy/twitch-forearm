@@ -1,4 +1,6 @@
 #include "emote_cache.h"
+#include "catalog_gzip.h"
+#include "emote_transport_policy.h"
 #include "twitch_client.h"
 #include "forearm/seventv_catalog.h"
 #include "forearm/catalog_store.h"
@@ -37,7 +39,12 @@ namespace {
 constexpr unsigned kEntries = 64;
 constexpr std::size_t kSourceLimit = 131072;
 constexpr unsigned kDimensionLimit = 128;
-constexpr std::uint32_t kPixelBudget = 512 * 1024;
+// The room catalog can exceed 500 KiB. Allow time for both TLS setup and its
+// bounded body transfer, including when the Wi-Fi receive window is small.
+constexpr std::int64_t kCatalogTransferBudgetMs = 25000;
+constexpr std::size_t kIdentityCatalogLimit = 4 * 1024 * 1024;
+constexpr std::uint32_t kPixelBudget = 1024 * 1024;
+static_assert(kPixelBudget == EmoteCacheStats{}.decoded_budget_bytes, "Report the actual decoded-pixel cap");
 using State = forearm::MediaCacheState;
 struct Animation {
     lv_img_dsc_t frames[32]{};
@@ -61,8 +68,7 @@ std::uint8_t request_storage[kEntries];
 portMUX_TYPE cache_mux = portMUX_INITIALIZER_UNLOCKED;
 EmoteCacheStats statistics{};
 std::uint64_t use_stamp = 0;
-std::int64_t cdn_backoff_until_ms = 0;
-std::int64_t provider_backoff_until_ms[3]{};
+forearm::EmoteTransportPolicy transport_policy;
 unsigned provider(const char* id) { return !std::strncmp(id, "7tv:", 4) ? 1 : !std::strncmp(id, "emoji:", 6) ? 2 : 0; }
 constexpr unsigned kCatalogEntries = 512;
 struct Catalog {
@@ -78,90 +84,195 @@ int active_catalog = -1, building_catalog = -1;
 char desired_channel[33]{};
 unsigned catalog_generation = 0, building_generation = 0, catalog_phase = 0;
 std::int64_t catalog_due_ms = 0, catalog_retry_after_ms = 0;
+forearm::EmoteCatalogRetry catalog_retry;
 
 std::int64_t now_ms() { return esp_timer_get_time() / 1000; }
 bool valid_id(const char* id) {
     char url[256];
     return id && std::strlen(id) < forearm::kMediaIdBytes && forearm::media_url(id, url, sizeof(url));
 }
+enum class ContentEncoding { Unspecified, Identity, Gzip, Unsupported };
 struct Download {
     unsigned char* bytes = nullptr;
     std::size_t length = 0;
     bool okay = false;
+    bool deferred = false;
     unsigned retry_after_seconds = 0;
+    ContentEncoding encoding = ContentEncoding::Unspecified;
 };
 esp_err_t header_event(esp_http_client_event_t* event) {
+    if (event->event_id != HTTP_EVENT_ON_HEADER || !event->header_key || !event->header_value) return ESP_OK;
     auto* response = static_cast<Download*>(event->user_data);
-    if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value &&
-        !strcasecmp(event->header_key, "Retry-After")) {
+    if (!strcasecmp(event->header_key, "Retry-After")) {
         response->retry_after_seconds = std::clamp(std::atoi(event->header_value), 1, 600);
+    } else if (!strcasecmp(event->header_key, "Content-Encoding")) {
+        if (response->encoding != ContentEncoding::Unspecified) response->encoding = ContentEncoding::Unsupported;
+        else if (!strcasecmp(event->header_value, "gzip")) response->encoding = ContentEncoding::Gzip;
+        else if (!strcasecmp(event->header_value, "identity")) response->encoding = ContentEncoding::Identity;
+        else response->encoding = ContentEncoding::Unsupported;
     }
     return ESP_OK;
 }
+
+// Only the asset worker touches this client. Catalog HTTP first closes it, so
+// no second asset/catalog TLS connection or client buffer is retained.
+struct AssetTransport {
+    esp_http_client_handle_t client = nullptr;
+    Download* response = nullptr;
+    bool server_close = false;
+    bool connected = false;
+} asset_transport;
+
+esp_err_t asset_event(esp_http_client_event_t* event) {
+    if (event->event_id == HTTP_EVENT_ON_CONNECTED) {
+        asset_transport.connected = true;
+        portENTER_CRITICAL(&cache_mux); ++statistics.transport_connections; portEXIT_CRITICAL(&cache_mux);
+    } else if (event->event_id == HTTP_EVENT_DISCONNECTED || event->event_id == HTTP_EVENT_ERROR) {
+        asset_transport.connected = false;
+    } else if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key &&
+               !strcasecmp(event->header_key, "Connection") && event->header_value &&
+               forearm::emote_connection_close(event->header_value)) {
+        asset_transport.server_close = true;
+    }
+    if (asset_transport.response) {
+        auto forwarded = *event;
+        forwarded.user_data = asset_transport.response;
+        return header_event(&forwarded);
+    }
+    return ESP_OK;
+}
+void close_asset_transport() {
+    if (asset_transport.client) {
+        esp_http_client_close(asset_transport.client);
+        esp_http_client_cleanup(asset_transport.client);
+        asset_transport.client = nullptr;
+        portENTER_CRITICAL(&cache_mux); ++statistics.transport_closes; portEXIT_CRITICAL(&cache_mux);
+    }
+    asset_transport.response = nullptr;
+    asset_transport.connected = false;
+    transport_policy.closed();
+    portENTER_CRITICAL(&cache_mux); statistics.transport_retained = false; portEXIT_CRITICAL(&cache_mux);
+}
+bool network_ready(const TwitchStatus& network) {
+    return network.wifi_connected && network.time_synchronized && !network.login_pending && !twitch_network_busy();
+}
 Download download(const char* id, bool animate = true) {
     Download result;
-    const auto deadline = now_ms() + 12000;
+    const auto started = now_ms();
+    const auto deadline = started + 12000;
     // Only an ASCII identifier is interpolated; origin/path/format/theme/size
     // are fixed. No credentials, arbitrary URLs or redirects are allowed.
     char url[256];
     if (!forearm::media_url(id, url, sizeof(url), animate)) return result;
-    esp_http_client_config_t config{};
-    config.url = url;
-    config.timeout_ms = 6000;
-    config.crt_bundle_attach = esp_crt_bundle_attach;
-    config.disable_auto_redirect = true;
-    config.buffer_size = 1024;
-    config.buffer_size_tx = 512;
-    config.event_handler = header_event;
-    config.user_data = &result;
-    config.user_agent = "ForearmChat/0.6";
-    auto client = esp_http_client_init(&config);
-    if (!client) return result;
-    if (esp_http_client_open(client, 0) == ESP_OK) {
+    const auto origin = provider(id);
+    // A stale keep-alive may fail before any HTTP response. One fresh GET is
+    // safe in that case, within the same total deadline; partial bodies and
+    // HTTP errors never receive an immediate retry.
+    for (unsigned attempt = 0; attempt < 2 && now_ms() < deadline; ++attempt) {
+        while (attempt && now_ms() < deadline && network_ready(twitch_status()) &&
+               !transport_policy.eligible(origin, now_ms(), true))
+            vTaskDelay(pdMS_TO_TICKS(forearm::EmoteTransportPolicy::kPollMs));
+        const bool ready = network_ready(twitch_status());
+        if (!ready || now_ms() >= deadline) {
+            result.deferred = !ready && attempt == 0;
+            close_asset_transport();
+            break;
+        }
+        const bool reused = asset_transport.client && transport_policy.can_reuse(origin, now_ms(), ready);
+        if (!reused) close_asset_transport();
+        if (!asset_transport.client) {
+            esp_http_client_config_t config{};
+            config.url = url;
+            config.timeout_ms = 6000;
+            config.crt_bundle_attach = esp_crt_bundle_attach;
+            config.disable_auto_redirect = true;
+            config.buffer_size = 1024;
+            config.buffer_size_tx = 512;
+            config.event_handler = asset_event;
+            config.user_agent = "ForearmChat/0.6";
+            asset_transport.client = esp_http_client_init(&config);
+            if (!asset_transport.client) break;
+        } else if (esp_http_client_set_url(asset_transport.client, url) != ESP_OK) {
+            close_asset_transport(); break;
+        }
+        auto client = asset_transport.client;
+        asset_transport.response = &result;
+        asset_transport.server_close = false;
+        transport_policy.started(now_ms());
         esp_http_client_set_timeout_ms(client, std::clamp<std::int64_t>(deadline - now_ms(), 1, 6000));
-        const auto content_length = esp_http_client_fetch_headers(client);
-        const auto status = esp_http_client_get_status_code(client);
-        portENTER_CRITICAL(&cache_mux); ++statistics.downloads; portEXIT_CRITICAL(&cache_mux);
-        if (status == 429) result.retry_after_seconds = std::max(result.retry_after_seconds, 60u);
-        if (status == 200 && content_length >= -1 && content_length <= static_cast<std::int64_t>(kSourceLimit)) {
-            result.bytes = static_cast<unsigned char*>(heap_caps_malloc(kSourceLimit, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-            if (result.bytes) {
-                bool complete = false;
-                while (result.length < kSourceLimit && now_ms() < deadline) {
-                    esp_http_client_set_timeout_ms(client, std::clamp<std::int64_t>(deadline - now_ms(), 1, 6000));
-                    const auto got = esp_http_client_read(client,
-                        reinterpret_cast<char*>(result.bytes + result.length),
-                        std::min<std::size_t>(1024, kSourceLimit - result.length));
-                    if (got < 0) break;
-                    if (got > 0) result.length += got;
-                    if (esp_http_client_is_complete_data_received(client)) { complete = true; break; }
-                    if (!got) break;
-                    // Yield between chunks. EventSub/auth use higher priority
-                    // on this core; touch/rendering have their own UI owner.
-                    vTaskDelay(pdMS_TO_TICKS(1));
+        const auto opening = now_ms();
+        const bool opened = esp_http_client_open(client, 0) == ESP_OK;
+        const auto open_ms = static_cast<std::uint32_t>(now_ms() - opening);
+        portENTER_CRITICAL(&cache_mux);
+        statistics.last_open_ms = open_ms;
+        statistics.max_open_ms = std::max(statistics.max_open_ms, open_ms);
+        if (reused && opened) ++statistics.transport_reuses;
+        portEXIT_CRITICAL(&cache_mux);
+        int status = -1;
+        if (opened) {
+            esp_http_client_set_timeout_ms(client, std::clamp<std::int64_t>(deadline - now_ms(), 1, 6000));
+            const auto content_length = esp_http_client_fetch_headers(client);
+            status = esp_http_client_get_status_code(client);
+            portENTER_CRITICAL(&cache_mux); ++statistics.downloads; portEXIT_CRITICAL(&cache_mux);
+            if (status == 429) result.retry_after_seconds = std::max(result.retry_after_seconds, 60u);
+            if (status == 200 && content_length >= -1 && content_length <= static_cast<std::int64_t>(kSourceLimit)) {
+                result.bytes = static_cast<unsigned char*>(heap_caps_malloc(kSourceLimit, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                if (result.bytes) {
+                    bool complete = false;
+                    while (result.length < kSourceLimit && now_ms() < deadline) {
+                        esp_http_client_set_timeout_ms(client, std::clamp<std::int64_t>(deadline - now_ms(), 1, 6000));
+                        const auto got = esp_http_client_read(client,
+                            reinterpret_cast<char*>(result.bytes + result.length),
+                            std::min<std::size_t>(1024, kSourceLimit - result.length));
+                        if (got < 0) break;
+                        if (got > 0) result.length += got;
+                        if (esp_http_client_is_complete_data_received(client)) { complete = true; break; }
+                        if (!got) break;
+                        // EventSub/auth have higher priority on this core.
+                        vTaskDelay(pdMS_TO_TICKS(1));
+                    }
+                    result.okay = complete && result.length >= 33 && now_ms() <= deadline;
                 }
-                result.okay = complete && result.length >= 33 && now_ms() <= deadline;
             }
         }
-        esp_http_client_close(client);
+        asset_transport.response = nullptr; // No callback can retain this stack object.
+        const bool reusable = result.okay && !result.retry_after_seconds &&
+            !asset_transport.server_close && asset_transport.connected;
+        transport_policy.completed(origin, now_ms(), reusable);
+        if (!reusable) close_asset_transport();
+        else { portENTER_CRITICAL(&cache_mux); statistics.transport_retained = true; portEXIT_CRITICAL(&cache_mux); }
+        if (result.okay || !reused || status > 0 || result.length || result.retry_after_seconds) break;
     }
-    esp_http_client_cleanup(client);
+    portENTER_CRITICAL(&cache_mux);
+    statistics.last_download_ms = static_cast<std::uint32_t>(now_ms() - started);
+    statistics.max_download_ms = std::max(statistics.max_download_ms, statistics.last_download_ms);
+    portEXIT_CRITICAL(&cache_mux);
     return result;
 }
 
 // Caller owns cache_mux. Ready entries with zero leases have already had their
 // LVGL decoder retired by the UI owner. Never free heap memory inside the lock.
-const std::uint8_t* retire_locked(Entry& entry) {
-    const auto* pixels = entry.descriptor.data;
+struct RetiredMemory {
+    const std::uint8_t* pixels = nullptr;
+    unsigned char* seed = nullptr;
+};
+void free_retired(RetiredMemory memory) {
+    heap_caps_free(const_cast<std::uint8_t*>(memory.pixels));
+    heap_caps_free(memory.seed);
+}
+RetiredMemory retire_locked(Entry& entry) {
+    const RetiredMemory memory{entry.descriptor.data, entry.seeded_png};
     if (entry.slot.state == State::Ready) {
         statistics.decoded_bytes -= entry.descriptor.data_size;
         --statistics.ready; ++statistics.evicted; ++statistics.generation;
     }
     entry.animation = nullptr;
     entry.descriptor = {};
+    entry.seeded_png = nullptr;
+    entry.seeded_bytes = 0;
     entry.slot = {};
     entry.id[0] = 0;
-    return pixels;
+    return memory;
 }
 bool reserve_pixels(std::uint32_t bytes) {
     for (;;) {
@@ -169,9 +280,9 @@ bool reserve_pixels(std::uint32_t bytes) {
         const bool fits = statistics.decoded_bytes + bytes <= kPixelBudget;
         const auto victim = fits ? -1 : forearm::media_cache_victim(kEntries,
             [](unsigned i) -> const forearm::MediaCacheSlot& { return entries[i].slot; }, true);
-        const auto* pixels = victim >= 0 ? retire_locked(entries[victim]) : nullptr;
+        const auto retired = victim >= 0 ? retire_locked(entries[victim]) : RetiredMemory{};
         portEXIT_CRITICAL(&cache_mux);
-        heap_caps_free(const_cast<std::uint8_t*>(pixels));
+        free_retired(retired);
         if (fits) return true;
         if (victim < 0) return false; // All remaining assets are leased.
     }
@@ -342,7 +453,55 @@ void add_catalog_emote(void* context, const forearm::CatalogEmote& emote) {
     if (!forearm::catalog_add(catalog.items, catalog.count, kCatalogEntries, emote)) ++catalog.skipped;
 }
 
+bool parse_compressed_catalog(const unsigned char* compressed, std::size_t bytes,
+                              forearm::SevenTvCatalogReader& parser, std::uint32_t& expanded_bytes) {
+    forearm::CatalogGzipEnvelope envelope{};
+    if (!forearm::parse_catalog_gzip(compressed, bytes, envelope) || !envelope.decoded_size) return false;
+    LodePNGDecompressSettings settings = lodepng_default_decompress_settings;
+    settings.max_output_size = envelope.decoded_size;
+    unsigned char* decoded = nullptr;
+    std::size_t size = 0;
+    const auto error = lodepng_inflate(&decoded, &size, envelope.deflate, envelope.deflate_size, &settings);
+    expanded_bytes = size;
+    const bool okay = !error && decoded && size == envelope.decoded_size &&
+                      forearm::verify_catalog_gzip(envelope, decoded, size, lodepng_crc32(decoded, size)) &&
+                      parser.feed(reinterpret_cast<const char*>(decoded), size);
+    lv_mem_free(decoded);
+    return okay;
+}
+
 bool fetch_catalog(Catalog& catalog, bool global, bool* has_channel_set = nullptr) {
+    close_asset_transport();
+    // If a provider's compressed representation exceeds the decode allocation
+    // bounds, its later attempts can still use the streaming identity path.
+    static bool global_identity = false, room_identity = false;
+    static char identity_room[sizeof(catalog.channel)]{};
+    if (!global && std::strcmp(identity_room, catalog.channel)) {
+        std::strcpy(identity_room, catalog.channel);
+        room_identity = false;
+    }
+    bool& prefer_identity = global ? global_identity : room_identity;
+    const auto started = now_ms();
+    const auto deadline = started + kCatalogTransferBudgetMs;
+    struct Activity {
+        std::int64_t started;
+        std::uint32_t received = 0, expanded = 0;
+        bool gzip = false, okay = false;
+        explicit Activity(std::int64_t now) : started(now) {
+            portENTER_CRITICAL(&cache_mux); statistics.catalog_active = true; portEXIT_CRITICAL(&cache_mux);
+        }
+        ~Activity() {
+            const auto elapsed = static_cast<std::uint32_t>(now_ms() - started);
+            portENTER_CRITICAL(&cache_mux);
+            statistics.catalog_active = false;
+            statistics.last_catalog_ms = elapsed;
+            statistics.max_catalog_ms = std::max(statistics.max_catalog_ms, elapsed);
+            statistics.last_catalog_wire_bytes = received;
+            statistics.last_catalog_json_bytes = expanded;
+            if (gzip && okay) ++statistics.catalog_gzip_successes;
+            portEXIT_CRITICAL(&cache_mux);
+        }
+    } activity(started);
     if (has_channel_set) *has_channel_set = false;
     char url[128];
     if (global) std::strcpy(url, "https://7tv.io/v3/emote-sets/global");
@@ -354,25 +513,54 @@ bool fetch_catalog(Catalog& catalog, bool global, bool* has_channel_set = nullpt
     config.event_handler = header_event; config.user_data = &headers; config.user_agent = "ForearmChat/0.6";
     auto client = esp_http_client_init(&config);
     if (!client) return false;
+    esp_http_client_set_header(client, "Accept-Encoding", prefer_identity ? "identity" : "gzip");
     bool okay = false;
     portENTER_CRITICAL(&cache_mux); ++statistics.catalog_fetches; portEXIT_CRITICAL(&cache_mux);
-    if (esp_http_client_open(client, 0) == ESP_OK) {
+    if (esp_http_client_open(client, 0) == ESP_OK && now_ms() < deadline) {
+        esp_http_client_set_timeout_ms(client, std::clamp<std::int64_t>(deadline - now_ms(), 1, 4000));
         const auto content_length = esp_http_client_fetch_headers(client);
         const auto status = esp_http_client_get_status_code(client);
-        if (!global && status == 404) okay = true; // No 7TV account: globals still work.
-        if (status == 200 && content_length >= -1 && content_length <= 4 * 1024 * 1024) {
+        const bool gzip = headers.encoding == ContentEncoding::Gzip;
+        const auto wire_limit = gzip ? forearm::kCatalogGzipMaxCompressed : kIdentityCatalogLimit;
+        activity.gzip = gzip;
+        if (!global && status == 404 && now_ms() < deadline) okay = true; // No 7TV account: globals still work.
+        if (status == 200 && (headers.encoding == ContentEncoding::Unsupported ||
+                              content_length > static_cast<std::int64_t>(wire_limit)))
+            prefer_identity = true;
+        if (status == 200 && headers.encoding != ContentEncoding::Unsupported && content_length >= -1 &&
+            content_length <= static_cast<std::int64_t>(wire_limit) && now_ms() < deadline) {
             forearm::SevenTvCatalogReader parser(add_catalog_emote, &catalog, global);
-            char chunk[1024]; bool complete = false, valid = true;
-            const auto deadline = now_ms() + 15000;
+            const auto capacity = content_length > 0 ? static_cast<std::size_t>(content_length) : wire_limit;
+            auto* compressed = gzip ? static_cast<unsigned char*>(heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) : nullptr;
+            char chunk[1024];
+            bool complete = false, valid = !gzip || compressed;
+            if (!valid) prefer_identity = true;
             while (valid && now_ms() < deadline) {
+                esp_http_client_set_timeout_ms(client, std::clamp<std::int64_t>(deadline - now_ms(), 1, 4000));
                 const auto got = esp_http_client_read(client, chunk, sizeof(chunk));
                 if (got < 0) break;
-                if (got > 0) valid = parser.feed(chunk, got);
+                if (got > 0) {
+                    const auto offset = activity.received;
+                    activity.received += got;
+                    if (gzip) {
+                        valid = activity.received <= capacity;
+                        if (valid) std::memcpy(compressed + offset, chunk, got);
+                        else prefer_identity = true;
+                    } else {
+                        activity.expanded = activity.received;
+                        valid = parser.feed(chunk, got);
+                    }
+                }
                 if (esp_http_client_is_complete_data_received(client)) { complete = true; break; }
                 if (!got) break;
                 vTaskDelay(pdMS_TO_TICKS(1));
             }
-            okay = complete && valid && parser.finish();
+            if (gzip && complete && valid) {
+                valid = parse_compressed_catalog(compressed, activity.received, parser, activity.expanded);
+                if (!valid) prefer_identity = true;
+            }
+            heap_caps_free(compressed);
+            okay = complete && valid && now_ms() <= deadline && parser.finish();
             if (okay && has_channel_set) *has_channel_set = parser.has_channel_set();
         }
         if (status == 429 || headers.retry_after_seconds)
@@ -380,8 +568,18 @@ bool fetch_catalog(Catalog& catalog, bool global, bool* has_channel_set = nullpt
         esp_http_client_close(client);
     }
     esp_http_client_cleanup(client);
+    activity.okay = okay;
     if (!okay) { portENTER_CRITICAL(&cache_mux); ++statistics.catalog_failures; portEXIT_CRITICAL(&cache_mux); }
     return okay;
+}
+
+// Caller holds cache_mux. Keep the old catalog authoritative on failure and
+// back off the whole transaction; a valid empty channel set counts as success.
+void schedule_catalog_refresh(bool complete) {
+    const auto delay = catalog_retry.complete(complete);
+    catalog_due_ms = now_ms() + delay;
+    statistics.catalog_consecutive_failures = catalog_retry.failures();
+    statistics.catalog_retry_delay_ms = static_cast<std::uint32_t>(delay);
 }
 
 void catalog_step(const TwitchStatus& network) {
@@ -447,7 +645,7 @@ void catalog_step(const TwitchStatus& network) {
         if (generation == catalog_generation) {
             statistics.catalog_ready = previous->global_ready || previous->channel_ready;
             statistics.catalog_channel_matched = previous->channel_ready && previous->channel_set && *previous->channel;
-            catalog_due_ms = now_ms() + 60000;
+            schedule_catalog_refresh(false);
         } else catalog_due_ms = 0;
         building_catalog = -1; catalog_phase = 0;
         portEXIT_CRITICAL(&cache_mux);
@@ -467,10 +665,39 @@ void catalog_step(const TwitchStatus& network) {
         statistics.catalog_ready = catalog.global_ready || catalog.channel_ready;
         statistics.catalog_channel_matched = catalog.channel_ready && catalog.channel_set && *catalog.channel;
         statistics.catalog_truncated += catalog.skipped;
-        catalog_due_ms = now_ms() + ((catalog.global_fetched && catalog.channel_fetched) ? 15 * 60 * 1000LL : 60000);
+        schedule_catalog_refresh(catalog.global_fetched && catalog.channel_fetched);
     } else catalog_due_ms = 0;
     building_catalog = -1; catalog_phase = 0;
     portEXIT_CRITICAL(&cache_mux);
+}
+
+// One bounded pass rotates blocked entries without sleeping behind each one.
+// A diagnostic seed or another provider can therefore bypass a rate-limited
+// item. UI arrivals cannot extend this pass indefinitely.
+bool take_request(std::uint8_t& slot, bool ready) {
+    if (xQueueReceive(requests, &slot, pdMS_TO_TICKS(forearm::EmoteTransportPolicy::kPollMs)) != pdTRUE) return false;
+    const auto count = std::min<unsigned>(kEntries, uxQueueMessagesWaiting(requests) + 1);
+    for (unsigned checked = 0; checked < count; ++checked) {
+        if (slot < kEntries) {
+            portENTER_CRITICAL(&cache_mux);
+            const auto& entry = entries[slot];
+            const bool waiting = entry.slot.state == State::Waiting;
+            const bool eligible = waiting && transport_policy.eligible(provider(entry.id), now_ms(), ready,
+                entry.seeded_png != nullptr);
+            portEXIT_CRITICAL(&cache_mux);
+            if (eligible) return true;
+            if (waiting && xQueueSend(requests, &slot, 0) != pdTRUE) {
+                portENTER_CRITICAL(&cache_mux);
+                entries[slot].slot.state = State::Failed;
+                entries[slot].slot.retry_at_ms = now_ms() + 1000;
+                ++statistics.rejected;
+                portEXIT_CRITICAL(&cache_mux);
+            }
+        }
+        if (checked + 1 == count || xQueueReceive(requests, &slot, 0) != pdTRUE) break;
+    }
+    vTaskDelay(pdMS_TO_TICKS(forearm::EmoteTransportPolicy::kPollMs));
+    return false;
 }
 
 void worker(void*) {
@@ -479,14 +706,17 @@ void worker(void*) {
     for (;;) {
         const auto stack_free = uxTaskGetStackHighWaterMark(nullptr);
         portENTER_CRITICAL(&cache_mux); statistics.worker_stack_free = stack_free; portEXIT_CRITICAL(&cache_mux);
+        const auto network = twitch_status();
+        const bool ready = network_ready(network);
+        if (transport_policy.must_close(now_ms(), ready)) close_asset_transport();
         // A busy asset queue must not starve the first catalog or its refresh.
         // One bounded HTTP phase per turn leaves asset work between phases.
-        if (now_ms() >= next_catalog_turn_ms) {
-            catalog_step(twitch_status());
+        if (transport_policy.catalog_turn_due(now_ms(), next_catalog_turn_ms, uxQueueMessagesWaiting(requests) != 0)) {
+            catalog_step(network);
             next_catalog_turn_ms = now_ms() + 2000;
         }
         std::uint8_t slot = 0;
-        if (xQueueReceive(requests, &slot, pdMS_TO_TICKS(200)) != pdTRUE || slot >= kEntries) {
+        if (!take_request(slot, network_ready(twitch_status()))) {
             // Retry recent demand even if chat is quiet. UI keeps viewport
             // demand alive; old offscreen messages cannot monopolize retries.
             int retry = -1;
@@ -514,50 +744,64 @@ void worker(void*) {
         const bool waiting = entry.slot.state == State::Waiting;
         portEXIT_CRITICAL(&cache_mux);
         if (!waiting) continue;
-        // Keep the ID queued during radio setup. This does not spend retries or
-        // start a TLS handshake before Wi-Fi and certificate time are ready.
-        portENTER_CRITICAL(&cache_mux); const bool has_seed = entry.seeded_png != nullptr; portEXIT_CRITICAL(&cache_mux);
-        const auto network = twitch_status();
-        if (!has_seed && (!network.wifi_connected || !network.time_synchronized || network.login_pending ||
-                         twitch_network_busy() || now_ms() < cdn_backoff_until_ms ||
-                         now_ms() < provider_backoff_until_ms[provider(entry.id)])) {
-            // Requeue instead of retaining one blocked item: an offline seed
-            // behind it must still be able to exercise the hardware decoder.
-            xQueueSend(requests, &slot, 0);
-            vTaskDelay(pdMS_TO_TICKS(100));
-            continue;
-        }
         Download source;
+        char asset_id[forearm::kMediaIdBytes];
         portENTER_CRITICAL(&cache_mux);
         entry.slot.state = State::Downloading;
-        if (entry.slot.attempts < 3) ++entry.slot.attempts;
+        std::memcpy(asset_id, entry.id, sizeof(asset_id));
         source.bytes = entry.seeded_png; source.length = entry.seeded_bytes;
         entry.seeded_png = nullptr; entry.seeded_bytes = 0;
         portEXIT_CRITICAL(&cache_mux);
-        if (source.bytes) source.okay = true;
-        else source = download(entry.id);
+        const bool has_seed = source.bytes != nullptr;
+        if (has_seed) source.okay = true;
+        else source = download(asset_id);
+        // Twitch may start work between dequeue and the HTTP start. Requeue
+        // without charging a failure or the asset's long retry backoff.
+        if (source.deferred) {
+            portENTER_CRITICAL(&cache_mux);
+            entry.slot.state = State::Waiting;
+            portEXIT_CRITICAL(&cache_mux);
+            if (xQueueSend(requests, &slot, 0) != pdTRUE) {
+                portENTER_CRITICAL(&cache_mux);
+                entry.slot.state = State::Failed;
+                entry.slot.retry_at_ms = now_ms() + forearm::EmoteTransportPolicy::kPollMs;
+                ++statistics.rejected;
+                portEXIT_CRITICAL(&cache_mux);
+            }
+            continue;
+        }
+        portENTER_CRITICAL(&cache_mux);
+        if (entry.slot.attempts < 3) ++entry.slot.attempts;
+        portEXIT_CRITICAL(&cache_mux);
         bool okay = decode(entry, source);
         heap_caps_free(source.bytes);
-        const bool supports_poster = provider(entry.id) == 0 ||
-            (provider(entry.id) == 1 && std::strstr(entry.id, ":a"));
+        if (!okay && !has_seed) close_asset_transport();
+        const auto origin = provider(asset_id);
+        const bool supports_poster = origin == 0 || (origin == 1 && std::strstr(asset_id, ":a"));
         if (!okay && !has_seed && supports_poster && !source.retry_after_seconds) {
-            // Bound animation failures to a static fallback, respecting CDN pacing.
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            auto poster = download(entry.id, false);
-            okay = decode_png(entry, poster);
-            source.retry_after_seconds = poster.retry_after_seconds;
-            heap_caps_free(poster.bytes);
+            // A failed animation gets one static fallback. Poll priority while
+            // waiting for the same start-spacing rule used by queued assets.
+            while (network_ready(twitch_status()) &&
+                   !transport_policy.eligible(origin, now_ms(), true))
+                vTaskDelay(pdMS_TO_TICKS(forearm::EmoteTransportPolicy::kPollMs));
+            if (network_ready(twitch_status())) {
+                auto poster = download(asset_id, false);
+                okay = decode_png(entry, poster);
+                source.retry_after_seconds = poster.retry_after_seconds;
+                heap_caps_free(poster.bytes);
+                if (!okay) close_asset_transport();
+            }
         }
         if (!okay) {
-            if (source.retry_after_seconds) provider_backoff_until_ms[provider(entry.id)] = now_ms() + source.retry_after_seconds * 1000LL;
             portENTER_CRITICAL(&cache_mux);
             entry.slot.retry_at_ms = now_ms() + forearm::media_cache_retry_delay(entry.slot.attempts);
             entry.slot.state = State::Failed;
             ++statistics.failed;
             portEXIT_CRITICAL(&cache_mux);
         }
-        // Never start a stream of downloads faster than one per second.
-        cdn_backoff_until_ms = std::max(cdn_backoff_until_ms, now_ms() + 1000);
+        if (source.retry_after_seconds) transport_policy.rate_limited(origin, now_ms(), source.retry_after_seconds);
+        // Seeds spend no network pacing budget. Real requests were paced at
+        // their start, so decode time and TLS setup do not add a second delay.
     }
 }
 } // namespace
@@ -589,7 +833,7 @@ bool emote_cache_request(const char* id) {
     const auto now = now_ms();
     int chosen = -1;
     bool matched = false, already = false;
-    const std::uint8_t* retired = nullptr;
+    RetiredMemory retired;
     portENTER_CRITICAL(&cache_mux);
     for (unsigned i = 0; i < kEntries; ++i) {
         auto& entry = entries[i];
@@ -616,7 +860,7 @@ bool emote_cache_request(const char* id) {
     }
     if (!already && chosen < 0 && !matched) ++statistics.rejected;
     portEXIT_CRITICAL(&cache_mux);
-    heap_caps_free(const_cast<std::uint8_t*>(retired));
+    free_retired(retired);
     if (already) return true;
     if (chosen < 0) return false;
     const auto slot = static_cast<std::uint8_t>(chosen);
@@ -719,6 +963,8 @@ void emote_cache_set_channel(const char* channel) {
     if (value != desired_channel) {
         std::memcpy(desired_channel, value.data(), value.size()); desired_channel[value.size()] = 0;
         ++catalog_generation; catalog_due_ms = 0;
+        catalog_retry.reset();
+        statistics.catalog_consecutive_failures = 0; statistics.catalog_retry_delay_ms = 0;
         ++statistics.catalog_generation;
         statistics.catalog_channel_matched = false;
     }
@@ -727,7 +973,8 @@ void emote_cache_set_channel(const char* channel) {
 }
 unsigned emote_cache_collect(const char* channel, const char* text,
                             forearm::MediaOccurrence* output, unsigned count, unsigned capacity) {
-    capacity = std::min(capacity, 8u); count = std::min(count, capacity);
+    capacity = std::min(capacity, forearm::kMaxMediaOccurrences);
+    count = std::min(count, capacity);
     if (!text || !output || count >= capacity) return count;
     const std::string_view message(text);
     if (message.size() > 2048) return count;
@@ -755,7 +1002,7 @@ bool emote_cache_seed_png(const char* id, const std::uint8_t* png, std::size_t b
     std::memcpy(copy, png, bytes);
     int matching = -1;
     bool enqueue = false;
-    const std::uint8_t* retired = nullptr;
+    RetiredMemory retired;
     portENTER_CRITICAL(&cache_mux);
     for (unsigned i = 0; i < kEntries; ++i) {
         const auto state = entries[i].slot.state;
@@ -780,7 +1027,7 @@ bool emote_cache_seed_png(const char* id, const std::uint8_t* png, std::size_t b
         }
     }
     portEXIT_CRITICAL(&cache_mux);
-    heap_caps_free(const_cast<std::uint8_t*>(retired));
+    free_retired(retired);
     if (copy) { heap_caps_free(copy); return false; }
     if (!enqueue) return true;
     const auto slot = static_cast<std::uint8_t>(chosen);

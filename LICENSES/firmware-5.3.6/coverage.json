@@ -78,6 +78,10 @@
       "sha256": "690c99f557fa8058c34f4c690cc7d306690002fd26e570571949fe5adae3b1cd"
     },
     {
+      "path": "LICENSES/esp-idf-5.3.6/ca-source/forearm-roots.pem",
+      "sha256": "fa0df1a0f27229fc469ca1bc3a63c846acb6516d015d134deda55ea9dca44319"
+    },
+    {
       "path": "LICENSES/esp-idf-5.3.6/lwIP-BSD.txt",
       "sha256": "8fb15ebdb19eb669e1d37fcd8e57a44c477fcc0e93a9ab0d181760965f94d5ed"
     },
@@ -154,13 +158,24 @@
       "basis": "ESP-IDF generated configuration/empty ELF translation unit"
     },
     "build/config/sdkconfig.h": {
-      "sha256": "027626ff8a2de475858f44d2027eed8ee3aa3f47d6fba878d830cf8e9915d338",
+      "sha256": "d1b6881de757165191ddebca67a0c542e8d59420447bf89df13a29c64ac9650d",
       "license": "Apache-2.0",
       "license_files": [
         "LICENSES/Apache-2.0.txt",
         "LICENSES/firmware-5.3.6/linked-source-notices.txt"
       ],
       "basis": "ESP-IDF generated configuration/empty ELF translation unit"
+    },
+    "build/esp-idf/mbedtls/x509_crt_bundle": {
+      "sha256": "7891f65d91c5e337744ef4b2ae30784d8f4826a3512d0bbacaba2c010972043a",
+      "license": "MPL-2.0 AND Apache-2.0",
+      "license_files": [
+        "LICENSES/Apache-2.0.txt",
+        "LICENSES/esp-idf-5.3.6/ca-source/forearm-roots.pem",
+        "LICENSES/firmware-5.3.6/MPL-2.0.txt",
+        "LICENSES/firmware-5.3.6/linked-source-notices.txt"
+      ],
+      "basis": "Pinned Espressif generator over exact reviewed Mozilla-derived custom PEM; payload/assembly independently verified"
     },
     "build/project_elf_src_esp32s3.c": {
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -172,16 +187,25 @@
       "basis": "ESP-IDF generated configuration/empty ELF translation unit"
     },
     "build/x509_crt_bundle.S": {
-      "sha256": "e8e030466e30b3735615e17c7886457032846e1cf33e67ab82e362edc7488bfa",
+      "sha256": "75d35ad33bfc6ab734d98bfb87bb081ba3b4b8a00db5be9e5b650d45aeb894ae",
       "license": "MPL-2.0 AND Apache-2.0",
       "license_files": [
         "LICENSES/Apache-2.0.txt",
-        "LICENSES/esp-idf-5.3.6/ca-source/cacrt_all.pem",
-        "LICENSES/esp-idf-5.3.6/ca-source/cacrt_local.pem",
+        "LICENSES/esp-idf-5.3.6/ca-source/forearm-roots.pem",
         "LICENSES/firmware-5.3.6/MPL-2.0.txt",
         "LICENSES/firmware-5.3.6/linked-source-notices.txt"
       ],
-      "basis": "Generated public Mozilla CA data and Espressif supplement; exact sources supplied"
+      "basis": "Pinned Espressif generator over exact reviewed Mozilla-derived custom PEM; payload/assembly independently verified"
+    },
+    "project/LICENSES/esp-idf-5.3.6/ca-source/forearm-roots.pem": {
+      "sha256": "fa0df1a0f27229fc469ca1bc3a63c846acb6516d015d134deda55ea9dca44319",
+      "license": "MPL-2.0",
+      "license_files": [
+        "LICENSES/esp-idf-5.3.6/ca-source/forearm-roots.pem",
+        "LICENSES/firmware-5.3.6/MPL-2.0.txt",
+        "LICENSES/firmware-5.3.6/linked-source-notices.txt"
+      ],
+      "basis": "Reviewed Mozilla-derived custom trust store; exact original PEM supplied"
     },
     "project/core/include/forearm/badge_caption.h": {
       "sha256": "fa055851e6cde6a754efcb256911659279af620378163376899d5ea9ec117f2c",
@@ -256,7 +280,7 @@
       "basis": "Original project code under root license; explicit font/panel SPDX takes precedence"
     },
     "project/core/include/forearm/emote_fragments.h": {
-      "sha256": "e6bb9585bef7cbf54323bf1009cb70450195ec768163222b1a40e122e4c683d0",
+      "sha256": "e83032c6c72b439f024d6e460eecca5332523920a444729979f2dc22bde64311",
       "license": "Apache-2.0",
       "license_files": [
         "LICENSES/Apache-2.0.txt",
@@ -283,7 +307,7 @@
       "basis": "Original project code under root license; explicit font/panel SPDX takes precedence"
     },
     "project/core/include/forearm/media.h": {
-      "sha256": "38faee97721c75892e91d0a0f63213e540974cfe859b297eaedcefd706d22c0e",
+      "sha256": "9b6fdd9a30c28684f982f6af60e794f58d1d21f36bbd08019bfbc694f46cf53c",
       "license": "Apache-2.0",
       "license_files": [
         "LICENSES/Apache-2.0.txt",
@@ -301,7 +325,7 @@
       "basis": "Original project code under root license; explicit font/panel SPDX takes precedence"
     },
     "project/core/include/forearm/media_enrich.h": {
-      "sha256": "9116570076ce6d380764b5e24d83340c74948f51572a2cdb444fcdb7a124ed90",
+      "sha256": "fd1a331ecb748bf3e71a8e25b59412784df7844370b9fb0f1264ab89418c270c",
       "license": "Apache-2.0",
       "license_files": [
         "LICENSES/Apache-2.0.txt",
@@ -568,7 +592,7 @@
       "basis": "Explicit SPDX; select Apache alternative for Mbed TLS"
     },
     "project/firmware/main/app_ui.cpp": {
-      "sha256": "28337dd1f641a228e167a49a68584f99a89ae674202752ca0c9094055f44be4b",
+      "sha256": "06cfbd8bf725c51e28588e1f41e72d02a96824566a5c68f63cbab82ee21f30c0",
       "license": "Apache-2.0",
       "license_files": [
         "LICENSES/Apache-2.0.txt",
@@ -577,7 +601,7 @@
       "basis": "Original project code under root license; explicit font/panel SPDX takes precedence"
     },
     "project/firmware/main/app_ui.h": {
-      "sha256": "76393e7b24038aea09118db0113039e963974a95af1e804cf4225aa2051c4de1",
+      "sha256": "7ec3dbec3814003a61ede51403aa7225ec4512d1a4901266f919d9215513eeca",
       "license": "Apache-2.0",
       "license_files": [
         "LICENSES/Apache-2.0.txt",
@@ -603,8 +627,17 @@
       ],
       "basis": "Original project code under root license; explicit font/panel SPDX takes precedence"
     },
+    "project/firmware/main/catalog_gzip.h": {
+      "sha256": "4e9c6896e8928dd390af8c06a7f14464a4e8a50859e6d4a67447e0e63a4c08be",
+      "license": "Apache-2.0",
+      "license_files": [
+        "LICENSES/Apache-2.0.txt",
+        "LICENSES/firmware-5.3.6/linked-source-notices.txt"
+      ],
+      "basis": "Original project code under root license; explicit font/panel SPDX takes precedence"
+    },
     "project/firmware/main/emote_cache.cpp": {
-      "sha256": "ff31420be8c18f44b91d49f29a8b7102dabf465fc58b46559f61bda51addd6fb",
+      "sha256": "858ae5cca540a35d6ab3f12e6e6e8a14911cf700522244c439c724ed451e8a6b",
       "license": "Apache-2.0",
       "license_files": [
         "LICENSES/Apache-2.0.txt",
@@ -613,7 +646,16 @@
       "basis": "Original project code under root license; explicit font/panel SPDX takes precedence"
     },
     "project/firmware/main/emote_cache.h": {
-      "sha256": "60d5d4182f796f449b527f48bd08c2433ec0a79d60ec6b380d38a5da09b34450",
+      "sha256": "8f01cd474785385f7b020d26b05826bef2cb8363ced0cd9728fecf0bf3a5985f",
+      "license": "Apache-2.0",
+      "license_files": [
+        "LICENSES/Apache-2.0.txt",
+        "LICENSES/firmware-5.3.6/linked-source-notices.txt"
+      ],
+      "basis": "Original project code under root license; explicit font/panel SPDX takes precedence"
+    },
+    "project/firmware/main/emote_transport_policy.h": {
+      "sha256": "82444077705fda7597110b3cebd710fc21db08773b9e9920d425387aa5cf8f79",
       "license": "Apache-2.0",
       "license_files": [
         "LICENSES/Apache-2.0.txt",
@@ -631,7 +673,7 @@
       "basis": "Original project code under root license; explicit font/panel SPDX takes precedence"
     },
     "project/firmware/main/main.cpp": {
-      "sha256": "3007c21be4bf52dedaf764bf087b4c23ae3ecefe32a1b19dfd035b2003c8a59e",
+      "sha256": "04bfbddcc2c9ce58413f4b3ec67e7ab1cb6b7733e48c95a4ed9c3651d4ce80ab",
       "license": "Apache-2.0",
       "license_files": [
         "LICENSES/Apache-2.0.txt",
@@ -658,7 +700,7 @@
       "basis": "Original project code under root license; explicit font/panel SPDX takes precedence"
     },
     "project/firmware/main/twitch_client.cpp": {
-      "sha256": "85102e6c9bd556eb9d385d8fe3054b1fc9622a1178724fbe37d62e904e7aad92",
+      "sha256": "3b7f69b9fa5ca2dac35845a4412c940e8e63a43bf012b78f2bcec344930b7367",
       "license": "Apache-2.0",
       "license_files": [
         "LICENSES/Apache-2.0.txt",
@@ -667,7 +709,7 @@
       "basis": "Original project code under root license; explicit font/panel SPDX takes precedence"
     },
     "project/firmware/main/twitch_client.h": {
-      "sha256": "5ef2e53a2024207cc197dbc12354e8b7eff339dc6509e6f37806362fdd4170cb",
+      "sha256": "d02f0f870e9db44593cb4a55832c48eeaa0b00750d0401146f266e26fcc51db9",
       "license": "Apache-2.0",
       "license_files": [
         "LICENSES/Apache-2.0.txt",
@@ -19101,7 +19143,9 @@
     "Reviewed compact chat header refinement: one added original Apache-2.0 header for role-icon selection and readable username colors, five changed original UI/network inputs, no external source/toolchain/font/prebuilt hashes or license/comment blocks changed. Vector role symbols are original drawing code, not vendored artwork. Existing exact platform variants and provenance are retained. Build freshness passed; hardware/release qualification remains separate.",
     "Reviewed original header-cache correction and icon-atlas drawing code: only app_ui.cpp and chat_header.h hashes change. No external inputs, artwork, font data, license/comment blocks or platform variants changed. Geometry settles before canvas preparation; bounded role atlases are original project pixels generated at runtime. Exact-image audit remains required.",
     "Reviewed original pause/Go live positioning update in app_ui.cpp. The top-left control and bounded unread caption leave the Settings target clear; no new external inputs, assets, license evidence or platform variants changed. Exact rebuilt-image audit remains required.",
-    "Reviewed 0.6.0-beta.1 freeze: original media.h and emote_cache.cpp updates bound animation output resizing, including narrow source images; no new paths, external source/font/toolchain/prebuilt hashes, notice blocks or platform variants changed. Sanitized/exhaustive dimension and GIF decoder tests cover the new path. Build freshness passed; final exact-image audit and hardware qualification remain required."
+    "Reviewed 0.6.0-beta.1 freeze: original media.h and emote_cache.cpp updates bound animation output resizing, including narrow source images; no new paths, external source/font/toolchain/prebuilt hashes, notice blocks or platform variants changed. Sanitized/exhaustive dimension and GIF decoder tests cover the new path. Build freshness passed; final exact-image audit and hardware qualification remain required.",
+    "Reviewed dense emote transport and rendering: original Apache-2.0 project code adds the bounded CDN transport policy, expands message metadata in PSRAM, and validates current author-sprite geometry. The only added linked input is the original emote_transport_policy.h header. Existing external inputs, notices and platform variants remain intact.",
+    "Reviewed 0.6.1-beta.1 custom trust-store and final media inputs: two added inputs are the exact Mozilla-derived forearm-roots.pem and its generated compact bundle. The custom-only configuration, generated assembly, and five original Apache-2.0 UI/cache/diagnostic sources were reviewed; the generated bundle and assembly match independent derivation from all 143 PEM certificates. The pinned ESP-IDF generator, bootloader configuration, external SDK/toolchain sources and prebuilt hashes are unchanged. The exact custom PEM and MPL-2.0 evidence are required distribution files. All existing reviewed Linux variants and provenance remain unchanged. No license/comment block changed in original code; final linked-image freshness and hash checks remain required."
   ],
   "variant_provenance": {
     "xtensa-esp-elf-esp-13.2.0_20250707-linux-amd64": {

@@ -184,5 +184,23 @@ int main() {
     CHECK(count == 3 && std::string_view(occurrences[0].id) == "25");
     const std::string many = u8"😀 😀 😀 😀 😀 😀 😀 😀 😀 😀";
     CHECK(collect_media(many, occurrences, 0, 8, lookup) == 8);
+    MediaOccurrence dense[forearm::kMaxMediaOccurrences]{};
+    std::string dense_emoji;
+    for (unsigned i = 0; i < forearm::kMaxMediaOccurrences + 5; ++i) dense_emoji += u8"😀 ";
+    CHECK(collect_media(dense_emoji, dense, 0, forearm::kMaxMediaOccurrences, lookup) == forearm::kMaxMediaOccurrences);
+    for (unsigned i = 0; i < forearm::kMaxMediaOccurrences; ++i)
+        CHECK(dense[i].byte_offset == i * 5 && dense[i].byte_length == 4);
+    std::string dense_aliases;
+    for (unsigned i = 0; i < forearm::kMaxMediaOccurrences; ++i) dense_aliases += "SYNTHETIC ";
+    CHECK(collect_media(dense_aliases, dense, 0, forearm::kMaxMediaOccurrences, lookup) == forearm::kMaxMediaOccurrences);
+    for (unsigned i = 0; i < forearm::kMaxMediaOccurrences; ++i)
+        CHECK(dense[i].byte_offset == i * 10 && dense[i].byte_length == 9);
+    // Native occurrences reserve their exact positions. Catalog/emoji matching
+    // fills the remaining positions without replacing or deduping repetitions.
+    dense[0] = {}; std::strcpy(dense[0].id, "25"); std::strcpy(dense[0].text, "SYNTHETIC");
+    dense[0].byte_offset = 10; dense[0].byte_length = 9; dense[0].position_valid = true;
+    CHECK(collect_media(dense_aliases, dense, 1, forearm::kMaxMediaOccurrences, lookup) == forearm::kMaxMediaOccurrences);
+    CHECK(std::string_view(dense[0].id) == "25" && dense[0].byte_offset == 10);
+    CHECK(dense[1].byte_offset == 0 && dense[2].byte_offset == 20);
     std::cout << "Bounded media LRU/leases/retries, provider retention/JSON, exact emoji, URLs and native priority passed\n";
 }

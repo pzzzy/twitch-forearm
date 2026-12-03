@@ -7,6 +7,7 @@ import time
 from device import connected
 
 ANONYMOUS_LOGIN = 'anonymousviewer_name_'
+DENSE_EMOTE_COUNT = 24
 
 
 def check(condition, reason):
@@ -43,11 +44,11 @@ def positioned_emote_fixture():
 def capacity_emote_fixture():
     prefix = 'SYNTHETIC '
     occurrences = []
-    for index in range(10):
+    for index in range(DENSE_EMOTE_COUNT):
         occurrences.append({'id': '25', 'text': 'Kappa', 'byte_offset': len(prefix.encode('utf-8')) + index * 6,
                             'byte_length': 5, 'position_valid': True})
     return {'name': ANONYMOUS_LOGIN, 'user_login': ANONYMOUS_LOGIN,
-            'text': prefix + ' '.join(['Kappa'] * 10), 'emotes': occurrences}
+            'text': prefix + ' '.join(['Kappa'] * DENSE_EMOTE_COUNT), 'emotes': occurrences}
 
 
 def images_equal(first, second):
@@ -151,10 +152,12 @@ def run_checks(d, output, report):
             'downloads': emote_state['emotes']['downloads'], 'visible_images': 1, 'literal_duplicates': 2}
         d.screen(output.parent / 'native-emote.png')
         clear_fixture()
-        capped = append_fixture('emote-occurrence-cap', capacity_emote_fixture())
-        check(capped['ui'].get('visible_emote_images', 0) == 8, 'Emote occurrence cap did not render exactly eight positioned images')
-        report['checks']['positioned_emote_occurrence_cap'] = {'provided': 10, 'rendered': 8, 'literal_overflow': 2}
-        d.screen(output.parent / 'native-emote-cap.png')
+        dense_fixture = capacity_emote_fixture()
+        dense = append_fixture('dense-emote-row', dense_fixture)
+        check(dense['ui'].get('visible_emote_images', 0) == DENSE_EMOTE_COUNT,
+              'Dense row did not render every positioned occurrence across wrapped lines')
+        report['checks']['dense_emote_row'] = {'provided': DENSE_EMOTE_COUNT, 'rendered': DENSE_EMOTE_COUNT}
+        d.screen(output.parent / 'native-dense-emotes.png')
 
         clear_fixture(); d.command('burst', count=100); time.sleep(.1)
         start = state('scroll-load-start'); begun = time.monotonic()

@@ -33,7 +33,9 @@ bool scale_update_requested = false, scale_commit_requested = false, scale_conta
 void (*startup_preview_callback)() = nullptr;
 bool startup_preview_requested = false;
 static_assert(sizeof(lv_color_t) == 2, "Native row sprites require RGB565 pixels");
-constexpr std::size_t kBodyBytes = 2080;
+constexpr std::size_t kBodyBytes = 2057 + 3 * kAppUiMaxEmotes;
+constexpr std::size_t kImageObjects = 8;
+static_assert(kAppUiMaxEmotes <= 256, "Compact emote ID indices require at most256 occurrences");
 constexpr std::uint32_t kEmoteMarker = 0xF0000;
 constexpr bool kSpriteCacheDefault = true;
 constexpr std::size_t kSpriteEntries = 32;
@@ -51,12 +53,34 @@ constexpr std::uint32_t kViolet = 0xBE98F1;
 constexpr std::uint32_t kAmber = 0xEBC17E;
 using Store = forearm::ChatStore<kHistory>;
 
+struct EmoteSpan {
+    std::uint16_t offset = 0, length = 0;
+    std::uint16_t width = 0, height = 0;
+    std::uint8_t id = 0;
+    bool ready = false;
+};
+// Variable-size PSRAM record: advances[count], spans[count], unique IDs[][129].
+// Repeated emotes retain one ID rather than80 copies of the same CDN key.
 struct EmoteRow {
+    unsigned count = 0, id_count = 0;
+    std::uint16_t *advances() { return reinterpret_cast<std::uint16_t *>(this + 1); }
+    const std::uint16_t *advances() const { return reinterpret_cast<const std::uint16_t *>(this + 1); }
+    EmoteSpan *spans() { return reinterpret_cast<EmoteSpan *>(advances() + count); }
+    const EmoteSpan *spans() const { return reinterpret_cast<const EmoteSpan *>(advances() + count); }
+    char *id(unsigned index) { return reinterpret_cast<char *>(spans() + count) + spans()[index].id * 129; }
+    const char *id(unsigned index) const { return reinterpret_cast<const char *>(spans() + count) + spans()[index].id * 129; }
+};
+struct RowMedia {
+    std::array<std::uint16_t, kAppUiMaxEmotes> advances{};
+    std::array<lv_point_t, kAppUiMaxEmotes> positions{};
+    std::array<const lv_img_dsc_t *, kAppUiMaxEmotes> sources{}, frames{};
+    std::array<bool, kAppUiMaxEmotes> visible{};
+    std::array<bool, kAppUiMaxEmotes> positioned{};
     unsigned count = 0;
-    char ids[8][129]{};
-    std::uint16_t offsets[8]{}, lengths[8]{};
-    std::uint16_t advances[8]{};
-    std::uint8_t ready_mask = 0;
+    std::uint64_t sequence = 0;
+    std::uint16_t revision = 0;
+    std::uint32_t font_generation = 0;
+    std::array<std::uint32_t, kAppUiMaxEmotes> acquire_generation{};
 };
 struct ModerationMetadata {
     char source_channel_id[33]{};
@@ -75,6 +99,7 @@ struct Layout {
     std::uint16_t revision = 1;
     std::uint32_t catalog_generation = 0;
     bool presented = false;
+    bool tombstone = false;
 };
 struct Row {
     lv_obj_t *button = nullptr;
@@ -94,9 +119,8 @@ struct Row {
     bool deleted = false;
     bool sprite_attempted = false;
     bool author_attempted = false;
-    std::array<std::uint16_t, 8> emote_advances{};
-    std::array<lv_obj_t *, 8> images{};
-    std::array<const lv_img_dsc_t *, 8> image_sources{};
+    RowMedia *media = nullptr;
+    std::array<lv_obj_t *, kImageObjects> images{};
 };
 
 Store *store = nullptr;
@@ -131,6 +155,7 @@ std::uint32_t scrolls = 0;
 std::uint32_t emote_rows = 0;
 std::uint32_t last_ready_emotes = 0;
 std::uint32_t last_media_generation = 0, last_catalog_generation = 0;
+std::uint32_t media_availability_epoch = 1;
 std::uint64_t next_media_request_ms = 0, catalog_scan_sequence = 0;
 bool catalog_scan_active = false, media_replan_pending = false;
 std::uint32_t font_generation = 1;
@@ -376,7 +401,7 @@ void update_status() {
 }
 
 bool emote_glyph(const lv_font_t *, lv_font_glyph_dsc_t *out, std::uint32_t letter, std::uint32_t) {
-    if (letter < kEmoteMarker || letter >= kEmoteMarker + 8) return false;
+    if (letter < kEmoteMarker || letter >= kEmoteMarker + kAppUiMaxEmotes) return false;
     *out = {};
     const auto index = letter - kEmoteMarker;
     out->adv_w = active_emote_advances && active_emote_advances[index] ?
@@ -600,25 +625,38 @@ unsigned emote_zoom(unsigned width_px, unsigned height_px) {
 }
 unsigned emote_zoom(const lv_img_dsc_t *source) { return emote_zoom(source->header.w, source->header.h); }
 bool update_emote_metrics(EmoteRow &meta, const Row *leased = nullptr) {
-    std::uint8_t mask = 0;
     bool changed = false;
+    std::array<unsigned, kAppUiMaxEmotes> widths{}, heights{};
+    std::array<bool, kAppUiMaxEmotes> queried{};
     for (unsigned i = 0; i < meta.count; ++i) {
         unsigned advance = lv_font_get_line_height(&message_font) + 1;
         unsigned image_width = 0, image_height = 0;
+        auto &span = meta.spans()[i];
         if (leased) {
-            if (const auto *source = leased->image_sources[i]) {
+            if (const auto *source = leased->media ? leased->media->sources[i] : nullptr) {
                 image_width = source->header.w; image_height = source->header.h;
             }
-        } else emote_cache_dimensions(meta.ids[i], image_width, image_height);
+        } else {
+            const auto key = span.id;
+            if (!queried[key]) {
+                emote_cache_dimensions(meta.id(i), widths[key], heights[key]);
+                queried[key] = true;
+            }
+            image_width = widths[key]; image_height = heights[key];
+        }
+        const bool ready = image_width && image_height;
+        if (span.ready != ready) layout_dirty = true;
+        span.ready = ready;
+        if (ready) { span.width = image_width; span.height = image_height; }
+        // Keep known intrinsic dimensions across eviction/offscreen release.
+        // Otherwise scrolling alone would shrink a wide image's reserved slot.
+        image_width = span.width; image_height = span.height;
         if (image_width && image_height) {
-            mask |= 1U << i;
             advance = std::max<unsigned>(advance, (image_width * emote_zoom(image_width, image_height) + 255) / 256 + 1);
         }
-        changed |= meta.advances[i] != advance;
-        meta.advances[i] = static_cast<std::uint16_t>(advance);
+        changed |= meta.advances()[i] != advance;
+        meta.advances()[i] = static_cast<std::uint16_t>(advance);
     }
-    changed |= meta.ready_mask != mask;
-    meta.ready_mask = mask;
     return changed;
 }
 
@@ -627,21 +665,19 @@ void body_text(const forearm::Message &message, const EmoteRow *emotes, char *ou
     const auto *raw = message.text.c_str();
     const auto length = message.text.view().size();
     std::size_t source = 0, written = 0;
+    unsigned occurrence = 0;
     while (source < length && written + 5 < kBodyBytes) {
-        unsigned replacement = 8;
-        if (emotes) for (unsigned i = 0; i < emotes->count; ++i)
-            if (source == emotes->offsets[i]) { replacement = i; break; }
-        if (replacement < 8) {
-            const auto marker = kEmoteMarker + replacement;
+        if (emotes && occurrence < emotes->count && source == emotes->spans()[occurrence].offset) {
+            const auto marker = kEmoteMarker + occurrence;
             out[written++] = static_cast<char>(0xF0 | (marker >> 18));
             out[written++] = static_cast<char>(0x80 | ((marker >> 12) & 63));
             out[written++] = static_cast<char>(0x80 | ((marker >> 6) & 63));
             out[written++] = static_cast<char>(0x80 | (marker & 63));
-            source += emotes->lengths[replacement];
+            source += emotes->spans()[occurrence++].length;
         } else {
             auto next = static_cast<std::uint32_t>(source);
             const auto letter = _lv_txt_encoded_next(raw, &next);
-            if (letter >= kEmoteMarker && letter < kEmoteMarker + 8) out[written++] = '?';
+            if (letter >= kEmoteMarker && letter < kEmoteMarker + kAppUiMaxEmotes) out[written++] = '?';
             else { const auto count = next - source; std::memcpy(out + written, raw + source, count); written += count; }
             source = next;
         }
@@ -670,7 +706,7 @@ int text_height(const char *text, const lv_font_t *font, int available_width) {
 std::int32_t measure_message(const forearm::Message &message, const EmoteRow *emotes = nullptr,
                              std::uint16_t *author_height = nullptr) {
     ScopedDuration timer{measure_duration};
-    InlineMetrics metrics{emotes ? emotes->advances : nullptr};
+    InlineMetrics metrics{emotes ? emotes->advances() : nullptr};
     char text[kBodyBytes];
     body_text(message, emotes, text);
     const auto author = lv_font_get_line_height(author_font(plain_author(message)));
@@ -792,10 +828,12 @@ AuthorSprite *find_author_sprite(const Row &row) {
     const auto *name = lv_label_get_text(row.author);
     const auto *font = lv_obj_get_style_text_font(row.author, LV_PART_MAIN);
     const auto foreground = lv_obj_get_style_text_color_filtered(row.author, LV_PART_MAIN);
+    const auto gutter = _lv_obj_get_ext_draw_size(row.author);
+    const auto image_width = lv_obj_get_width(row.author) + 2 * gutter;
     for (auto &sprite : author_sprites)
         if (sprite.pixels && sprite.font_generation == font_generation && sprite.font == font &&
             sprite.height == row.body_y - header_gap && sprite.text_color.full == foreground.full &&
-            sprite.gutter == _lv_obj_get_ext_draw_size(row.author) &&
+            sprite.gutter == gutter && sprite.image.header.w == image_width &&
             !std::strcmp(sprite.name, name)) return &sprite;
     return nullptr;
 }
@@ -977,7 +1015,7 @@ void prepare_sprite(Row &row) {
     lv_canvas_set_buffer(sprite_canvas, pixels, body_width, row.body_height, LV_IMG_CF_TRUE_COLOR);
     lv_draw_label_dsc_t descriptor;
     body_descriptor(row, descriptor);
-    InlineMetrics metrics{row.emote_advances.data()};
+    InlineMetrics metrics{row.media ? row.media->advances.data() : nullptr};
     // Rasterize outside the main DRAW callback. This can cost one cold frame;
     // subsequent frames copy opaque RGB565 instead of mixing each glyph pixel.
     lv_canvas_draw_text(sprite_canvas, 0, 0, body_width, &descriptor, row.body_text);
@@ -1104,7 +1142,7 @@ void body_draw_event(lv_event_t *event) {
     if (!row->body_text) return;
     lv_draw_label_dsc_t descriptor;
     body_descriptor(*row, descriptor);
-    InlineMetrics metrics{row->emote_advances.data()};
+    InlineMetrics metrics{row->media ? row->media->advances.data() : nullptr};
     lv_area_t area;
     lv_obj_get_coords(lv_event_get_target(event), &area);
     const auto started = esp_timer_get_time();
@@ -1119,6 +1157,20 @@ void body_draw_event(lv_event_t *event) {
         if (sprite_cache_enabled) ++sprite_cache_misses;
         lv_draw_label(lv_event_get_draw_ctx(event), &descriptor, &area,
                       row->body_text, &row->text_hint);
+    }
+    if (row->media) for (unsigned i = kImageObjects; i < row->media->count; ++i) {
+        const auto *frame = row->media->visible[i] ? row->media->frames[i] : nullptr;
+        if (!frame) continue;
+        lv_draw_img_dsc_t image_descriptor; lv_draw_img_dsc_init(&image_descriptor);
+        image_descriptor.zoom = emote_zoom(frame);
+        const int image_height = (frame->header.h * image_descriptor.zoom + 255) / 256;
+        const auto position = row->media->positions[i];
+        lv_area_t image_area;
+        image_area.x1 = area.x1 + position.x;
+        image_area.y1 = area.y1 + position.y + std::max<int>(0, (lv_font_get_line_height(&inline_font) - image_height) / 2);
+        image_area.x2 = image_area.x1 + frame->header.w - 1;
+        image_area.y2 = image_area.y1 + frame->header.h - 1;
+        lv_draw_img(lv_event_get_draw_ctx(event), &image_descriptor, &image_area, frame);
     }
     const auto elapsed = static_cast<std::uint32_t>(esp_timer_get_time() - started);
     text_draw_total_us += elapsed;
@@ -1135,84 +1187,117 @@ const lv_img_dsc_t detached_image = [] {
     return image;
 }();
 void release_row_image(Row &row, unsigned index) {
-    const auto *previous = row.image_sources[index];
-    if (row.images[index]) {
+    const auto *previous = row.media ? row.media->sources[index] : nullptr;
+    if (index < row.images.size() && row.images[index]) {
         lv_obj_add_flag(row.images[index], LV_OBJ_FLAG_HIDDEN);
-        // NULL is not a reliable detach for LVGL8 images. A stable tiny source
-        // removes the object's old descriptor borrow before releasing its lease.
         if (lv_img_get_src(row.images[index]) != &detached_image)
             lv_img_set_src(row.images[index], &detached_image);
     }
-    row.image_sources[index] = nullptr;
+    if (row.media) { row.media->sources[index] = nullptr; row.media->frames[index] = nullptr; }
     if (previous) emote_cache_release(previous);
 }
 void release_row_images(Row &row) {
-    for (unsigned i = 0; i < row.images.size(); ++i) release_row_image(row, i);
+    if (!row.media || !row.media->count) return;
+    for (unsigned i = 0; i < row.media->count; ++i) release_row_image(row, i);
+    std::fill_n(row.media->visible.begin(), row.media->count, false);
+    row.media->count = 0; row.media->font_generation = 0;
 }
-void sync_row_images(Row &row, const EmoteRow *meta) {
-    for (unsigned i = 0; i < row.image_sources.size(); ++i) {
-        const auto *id = meta && i < meta->count ? meta->ids[i] : nullptr;
-        if (id && row.image_sources[i] && emote_cache_matches(id, row.image_sources[i])) continue;
-        if (row.image_sources[i] || row.images[i]) release_row_image(row, i);
-        if (id) row.image_sources[i] = emote_cache_acquire(id);
+
+void inline_positions(const char *text, RowMedia &media, unsigned count) {
+    InlineMetrics metrics{media.advances.data()};
+    const auto length = std::strlen(text);
+    std::size_t line = 0;
+    int y = 0;
+    const int line_height = lv_font_get_line_height(&inline_font);
+    media.positioned.fill(false);
+    while (line < length) {
+        auto bytes = _lv_txt_get_next_line(text + line, &inline_font, 0,
+                                           width - 2 * kSide, nullptr, LV_TEXT_FLAG_NONE);
+        if (!bytes) bytes = std::max<unsigned>(1, _lv_txt_encoded_size(text + line));
+        const auto end = std::min<std::size_t>(length, line + bytes);
+        auto cursor = static_cast<std::uint32_t>(line);
+        int x = 0;
+        while (cursor < end) {
+            const auto letter = _lv_txt_encoded_next(text, &cursor);
+            auto peek = cursor;
+            const auto next = cursor < end ? _lv_txt_encoded_next(text, &peek) : 0;
+            if (letter >= kEmoteMarker && letter < kEmoteMarker + count) {
+                const auto index = letter - kEmoteMarker;
+                media.positions[index] = {static_cast<lv_coord_t>(x), static_cast<lv_coord_t>(y)};
+                media.positioned[index] = true;
+            }
+            x += lv_font_get_glyph_width(&inline_font, letter, next);
+        }
+        line = end; y += line_height + line_space;
     }
+}
+void sync_row_images(Row &row, const Layout &item, const forearm::Message &message, int top) {
+    const auto *meta = message.deleted ? nullptr : item.emotes;
+    if (!meta) { release_row_images(row); return; }
+    if (!row.media) {
+        auto *memory = heap_caps_malloc(sizeof(RowMedia), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!memory) return;
+        row.media = new (memory) RowMedia();
+    }
+    auto &media = *row.media;
+    const bool rebind = media.sequence != item.sequence || media.revision != item.revision;
+    if (rebind || media.font_generation != font_generation) {
+        media.advances.fill(0);
+        std::copy_n(meta->advances(), meta->count, media.advances.begin());
+        char text[kBodyBytes]; body_text(message, meta, text);
+        inline_positions(text, media, meta->count);
+        media.font_generation = font_generation;
+    }
+    std::array<bool, kAppUiMaxEmotes> visible{};
+    const int body_y = header_gap + item.author_height;
+    const int line_height = lv_font_get_line_height(&inline_font);
+    for (unsigned i = 0; i < meta->count; ++i)
+        visible[i] = media.positioned[i] && top + body_y + media.positions[i].y < scroll_y + chat_height &&
+                     top + body_y + media.positions[i].y + line_height > scroll_y;
+    for (unsigned i = 0; i < std::max<unsigned>(meta->count, media.count); ++i) {
+        const auto *id = i < meta->count && visible[i] ? meta->id(i) : nullptr;
+        if (!id) { release_row_image(row, i); continue; }
+        if (media.sources[i] && (!rebind || emote_cache_matches(id, media.sources[i]))) continue;
+        if (media.sources[i]) release_row_image(row, i);
+        if (rebind || !media.visible[i] || media.acquire_generation[i] != media_availability_epoch) {
+            media.sources[i] = emote_cache_acquire(id);
+            media.acquire_generation[i] = media_availability_epoch;
+        }
+    }
+    media.visible = visible; media.count = meta->count;
+    media.sequence = item.sequence; media.revision = item.revision;
 }
 
 void render_emotes(Row &row, const Layout *item) {
     const auto *meta = item ? item->emotes : nullptr;
-    InlineMetrics metrics{meta ? meta->advances : nullptr};
-    std::array<lv_point_t, 8> positions{};
-    std::array<bool, 8> positioned{};
-    if (meta && row.body_text) {
-        const auto length = std::strlen(row.body_text);
-        std::size_t line = 0;
-        int y = row.body_y;
-        while (line < length) {
-            auto count = _lv_txt_get_next_line(row.body_text + line, &inline_font, 0,
-                                               width - 2 * kSide, nullptr, LV_TEXT_FLAG_NONE);
-            if (!count) count = std::max<unsigned>(1, _lv_txt_encoded_size(row.body_text + line));
-            const auto end = std::min<std::size_t>(length, line + count);
-            auto cursor = static_cast<std::uint32_t>(line);
-            int x = kSide;
-            while (cursor < end) {
-                const auto letter = _lv_txt_encoded_next(row.body_text, &cursor);
-                auto peek = cursor;
-                const auto next = cursor < end ? _lv_txt_encoded_next(row.body_text, &peek) : 0;
-                if (letter >= kEmoteMarker && letter < kEmoteMarker + 8) {
-                    const auto index = letter - kEmoteMarker;
-                    positions[index] = {static_cast<lv_coord_t>(x), static_cast<lv_coord_t>(y)};
-                    positioned[index] = true;
-                }
-                x += lv_font_get_glyph_width(&inline_font, letter, next);
-            }
-            line = end;
-            y += lv_font_get_line_height(&inline_font) + line_space;
+    if (!row.media || !meta) { release_row_images(row); return; }
+    auto &media = *row.media;
+    for (unsigned i = 0; i < media.count; ++i) {
+        const auto *lease = media.visible[i] ? media.sources[i] : nullptr;
+        const lv_img_dsc_t *frame = nullptr;
+        if (lease) {
+            for (unsigned previous = 0; previous < i; ++previous)
+                if (media.sources[previous] == lease) { frame = media.frames[previous]; break; }
+            if (!frame) frame = emote_cache_frame(lease, static_cast<uint32_t>(now_ms()));
         }
-    }
-    for (unsigned i = 0; i < row.images.size(); ++i) {
-        const auto *source = meta && i < meta->count && positioned[i] && (meta->ready_mask & (1U << i)) ?
-                             row.image_sources[i] : nullptr;
-        if (!source) {
-            if (row.image_sources[i] || row.images[i]) release_row_image(row, i);
+        const bool changed = media.frames[i] != frame;
+        media.frames[i] = frame;
+        if (i >= row.images.size()) {
+            if (changed) lv_obj_invalidate(row.body);
             continue;
         }
+        if (!frame) { if (row.images[i]) lv_obj_add_flag(row.images[i], LV_OBJ_FLAG_HIDDEN); continue; }
         if (!row.images[i]) {
             row.images[i] = lv_img_create(row.button);
             lv_obj_clear_flag(row.images[i], LV_OBJ_FLAG_CLICKABLE);
         }
-        source = emote_cache_frame(source, static_cast<uint32_t>(now_ms()));
-        if (lv_img_get_src(row.images[i]) != source) {
-            lv_img_set_src(row.images[i], source);
-        }
-        // LVGL resets the pivot to the source centre on every assignment.
-        // Inline positions describe the scaled top-left, including on rebind.
+        if (lv_img_get_src(row.images[i]) != frame) lv_img_set_src(row.images[i], frame);
         lv_img_set_pivot(row.images[i], 0, 0);
-        const auto desired_zoom = emote_zoom(source);
-        if (lv_img_get_zoom(row.images[i]) != desired_zoom) lv_img_set_zoom(row.images[i], desired_zoom);
-        const auto zoom = lv_img_get_zoom(row.images[i]);
-        const int image_height = (source->header.h * zoom + 255) / 256;
-        lv_obj_set_pos(row.images[i], positions[i].x,
-                       positions[i].y + std::max<int>(0, (lv_font_get_line_height(&inline_font) - image_height) / 2));
+        const auto zoom = emote_zoom(frame);
+        if (lv_img_get_zoom(row.images[i]) != zoom) lv_img_set_zoom(row.images[i], zoom);
+        const int image_height = (frame->header.h * zoom + 255) / 256;
+        lv_obj_set_pos(row.images[i], kSide + media.positions[i].x,
+            row.body_y + media.positions[i].y + std::max<int>(0, (lv_font_get_line_height(&inline_font) - image_height) / 2));
         lv_obj_clear_flag(row.images[i], LV_OBJ_FLAG_HIDDEN);
     }
 }
@@ -1251,15 +1336,32 @@ void refresh_visible_emotes() {
 }
 
 void release_deleted_emotes() {
+    std::int32_t anchor_top = 0;
+    const auto anchor = first_visible(&anchor_top);
+    const auto anchor_offset = scroll_y - anchor_top;
+    bool resized = false;
     for (std::size_t i = 0; i < layout_count; ++i) {
         const auto *message = store->at(i);
-        if (message && message->deleted) invalidate_sprite(message->sequence);
-        if (layout[i].emotes && message && message->deleted) {
+        if (!message || !message->deleted || layout[i].tombstone) continue;
+        auto &item = layout[i];
+        item.tombstone = true;
+        invalidate_sprite(message->sequence);
+        if (item.emotes) {
             for (auto &row : rows) if (row.sequence == message->sequence) release_row_images(row);
-            heap_caps_free(layout[i].emotes);
-            layout[i].emotes = nullptr;
+            heap_caps_free(item.emotes);
+            item.emotes = nullptr;
             --emote_rows;
         }
+        const auto old_height = item.height;
+        item.height = measure_message(*message, nullptr, &item.author_height);
+        total_height += item.height - old_height;
+        resized |= item.height != old_height;
+        ++item.revision;
+    }
+    if (resized && store->paused() && layout_count) {
+        std::int32_t top = 0;
+        for (std::size_t i = 0; i < anchor; ++i) top += layout[i].height;
+        scroll_y = top + std::min<std::int32_t>(anchor_offset, layout[anchor].height - 1);
     }
 }
 
@@ -1296,16 +1398,26 @@ void refresh_one_catalog_message() {
     if (item.presented) return;
     const auto *message = store->at(index);
     if (!message || message->deleted) return;
-    std::array<forearm::MediaOccurrence, 8> occurrences{};
+    struct CatalogScratch {
+        std::array<forearm::MediaOccurrence, kAppUiMaxEmotes> occurrences{};
+        std::array<AppUiEmote, kAppUiMaxEmotes> input{};
+    };
+    static CatalogScratch *scratch = nullptr;
+    if (!scratch) {
+        auto *memory = heap_caps_malloc(sizeof(CatalogScratch), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!memory) return;
+        scratch = new (memory) CatalogScratch();
+    }
+    auto &occurrences = scratch->occurrences;
     unsigned count = 0;
     // Only native Twitch occurrences survive a new catalog interpretation.
     // Their exact transport spans retain priority over third-party aliases.
     if (item.emotes) for (unsigned i = 0; i < item.emotes->count; ++i) {
-        const auto *id = item.emotes->ids[i];
+        const auto *id = item.emotes->id(i);
         if (!std::strncmp(id, "7tv:", 4) || !std::strncmp(id, "emoji:", 6)) continue;
-        const auto length = item.emotes->lengths[i], offset = item.emotes->offsets[i];
+        const auto length = item.emotes->spans()[i].length, offset = item.emotes->spans()[i].offset;
         if (length > 64) return; // Keep unusual diagnostic/native metadata intact.
-        auto &value = occurrences[count++];
+        auto &value = occurrences[count++]; value = {};
         std::strcpy(value.id, id);
         std::memcpy(value.text, message->text.c_str() + offset, length);
         value.byte_offset = offset; value.byte_length = length; value.position_valid = true;
@@ -1314,25 +1426,57 @@ void refresh_one_catalog_message() {
         message->channel_id.c_str(), message->text.c_str(), occurrences.data(), count, occurrences.size()));
     bool same = count == (item.emotes ? item.emotes->count : 0);
     for (unsigned i = 0; same && i < count; ++i)
-        same = item.emotes->offsets[i] == occurrences[i].byte_offset &&
-               item.emotes->lengths[i] == occurrences[i].byte_length && !std::strcmp(item.emotes->ids[i], occurrences[i].id);
+        same = item.emotes->spans()[i].offset == occurrences[i].byte_offset &&
+               item.emotes->spans()[i].length == occurrences[i].byte_length && !std::strcmp(item.emotes->id(i), occurrences[i].id);
     if (same) return;
-    std::array<AppUiEmote, 8> input{};
+    auto &input = scratch->input;
     for (unsigned i = 0; i < count; ++i)
         input[i] = {occurrences[i].id, occurrences[i].text, occurrences[i].byte_offset,
                     occurrences[i].byte_length, occurrences[i].position_valid};
     app_ui_set_message_emotes(message->channel_id.c_str(), message->message_id.c_str(), input.data(), count);
 }
-void request_visible_media() {
-    if (now_ms() < next_media_request_ms) return;
-    next_media_request_ms = now_ms() + 1000;
+struct MediaDemand {
+    char id[129]{};
+    std::uint32_t hash = 0;
+    std::uint64_t requested_at = 0, seen_at = 0;
+};
+void request_visible_media(bool immediate = false) {
+    const auto now = now_ms();
+    if (!immediate && now < next_media_request_ms) return;
+    next_media_request_ms = now + 1000;
     if (!emote_cache_init()) return;
+    constexpr unsigned capacity = 128, per_turn = 8;
+    static MediaDemand *demand = nullptr;
+    if (!demand) {
+        auto *memory = heap_caps_malloc(sizeof(MediaDemand) * capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!memory) return;
+        demand = static_cast<MediaDemand *>(memory);
+        for (unsigned i = 0; i < capacity; ++i) new (demand + i) MediaDemand();
+    }
+    unsigned requested = 0;
     for (const auto &row : rows) {
-        if (!row.sequence || row.top >= scroll_y + chat_height || row.top + row.height <= scroll_y) continue;
+        if (!row.media || !row.sequence) continue;
         const auto index = layout_index(row.sequence);
         if (index >= layout_count || layout[index].sequence != row.sequence || !layout[index].emotes) continue;
-        for (unsigned i = 0; i < layout[index].emotes->count; ++i)
-            emote_cache_request(layout[index].emotes->ids[i]);
+        const auto &meta = *layout[index].emotes;
+        std::array<bool, kAppUiMaxEmotes> seen{};
+        for (unsigned i = 0; i < meta.count; ++i) {
+            if (!row.media->visible[i] || seen[meta.spans()[i].id]) continue;
+            seen[meta.spans()[i].id] = true;
+            const auto *id = meta.id(i);
+            std::uint32_t hash = 2166136261u;
+            for (const auto *letter = id; *letter; ++letter) hash = (hash ^ static_cast<unsigned char>(*letter)) * 16777619u;
+            MediaDemand *entry = nullptr, *oldest = demand;
+            for (unsigned j = 0; j < capacity; ++j) {
+                if (demand[j].hash == hash && !std::strcmp(demand[j].id, id)) { entry = demand + j; break; }
+                if (!demand[j].hash || demand[j].seen_at < oldest->seen_at) oldest = demand + j;
+            }
+            if (!entry) { entry = oldest; *entry = {}; entry->hash = hash; std::strcpy(entry->id, id); }
+            entry->seen_at = now;
+            if (entry->requested_at && now - entry->requested_at < 1000) continue;
+            if (requested == per_turn) { next_media_request_ms = now + 20; continue; }
+            emote_cache_request(id); entry->requested_at = now ? now : 1; ++requested;
+        }
     }
 }
 
@@ -1385,7 +1529,7 @@ void render_rows() {
             if (row.sequence != message->sequence) {
                 row.sequence = message->sequence; row.font_generation = 0;
             }
-            sync_row_images(row, message->deleted ? nullptr : item.emotes);
+            sync_row_images(row, item, *message, positions[i]);
             if (item.emotes && !message->deleted && update_emote_metrics(*item.emotes, &row)) {
                 const auto old_height = item.height;
                 item.height = measure_message(*message, item.emotes, &item.author_height);
@@ -1462,8 +1606,7 @@ void render_rows() {
             char name[104];
             compact_author(full_name, font, kAuthorWidth - badge_width, name, sizeof(name));
             lv_label_set_text(row.author, name);
-            row.emote_advances.fill(0);
-            if (item.emotes) std::copy(std::begin(item.emotes->advances), std::end(item.emotes->advances), row.emote_advances.begin());
+
             if (row.body_text) {
                 body_text(*message, item.emotes, row.body_text);
             }
@@ -1481,6 +1624,7 @@ void render_rows() {
             lv_obj_add_flag(rows[i].button, LV_OBJ_FLAG_HIDDEN);
         render_emotes(rows[i], nullptr);
     }
+    request_visible_media(true);
 }
 
 void close_overlay() {
@@ -2307,6 +2451,7 @@ void app_ui_tick() {
     }
     const auto cache = emote_cache_stats();
     if (cache.generation != last_media_generation || cache.ready != last_ready_emotes) {
+        ++media_availability_epoch;
         last_media_generation = cache.generation;
         last_ready_emotes = cache.ready;
         // Compact only verified occurrences once when their assets arrive.
@@ -2324,12 +2469,20 @@ void app_ui_tick() {
         static uint64_t animation_tick = 0;
         if (now_ms() >= animation_tick) {
             animation_tick = now_ms() + 50;
-            for (auto& row : rows) for (unsigned i = 0; i < row.images.size(); ++i) {
-                if (!row.images[i] || !row.image_sources[i]) continue;
-                const auto* frame = emote_cache_frame(row.image_sources[i], static_cast<uint32_t>(now_ms()));
-                if (lv_img_get_src(row.images[i]) != frame) {
-                    lv_img_set_src(row.images[i], frame);
-                    lv_img_set_pivot(row.images[i], 0, 0);
+            for (auto &row : rows) {
+                if (!row.media) continue;
+                for (unsigned i = 0; i < row.media->count; ++i) {
+                    const auto *lease = row.media->visible[i] ? row.media->sources[i] : nullptr;
+                    if (!lease) continue;
+                    const lv_img_dsc_t *frame = nullptr;
+                    for (unsigned j = 0; j < i; ++j)
+                        if (row.media->sources[j] == lease) { frame = row.media->frames[j]; break; }
+                    if (!frame) frame = emote_cache_frame(lease, static_cast<uint32_t>(now_ms()));
+                    if (row.media->frames[i] == frame) continue;
+                    row.media->frames[i] = frame;
+                    if (i < row.images.size() && row.images[i]) {
+                        lv_img_set_src(row.images[i], frame); lv_img_set_pivot(row.images[i], 0, 0);
+                    } else lv_obj_invalidate(row.body);
                 }
             }
         }
@@ -2357,7 +2510,6 @@ void app_ui_tick() {
     synchronize_anchor();
     layout_dirty = media_replan_pending;
     follow_dirty = false;
-    request_visible_media();
     update_status();
 }
 
@@ -2414,40 +2566,60 @@ void app_ui_set_message_emotes(const char *channel_id, const char *message_id,
     if (!store || !channel_id || !message_id || (!emotes && emote_count)) return;
     for (std::size_t i = 0; i < layout_count; ++i) {
         const auto *message = store->at(i);
-        if (message->channel_id.view() != channel_id || message->message_id.view() != message_id || message->deleted)
-            continue;
-        // Copy only exact identifiers. Image decode is asynchronous and no
-        // network-owned event pointers survive this call.
+        if (message->channel_id.view() != channel_id || message->message_id.view() != message_id || message->deleted) continue;
         if (!emote_count && !layout[i].emotes) return;
-        EmoteRow *meta = nullptr;
-        if (emote_count) {
-            void *memory = heap_caps_malloc(sizeof(EmoteRow), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            if (!memory) return; // Original emote alt text remains fully readable.
-            meta = new (memory) EmoteRow();
-        }
-        for (unsigned j = 0; j < std::min<unsigned>(emote_count, 8); ++j) {
-            if (!emotes[j].id || !emotes[j].text || !emotes[j].position_valid || !emotes[j].byte_length) continue;
-            const auto len = strnlen(emotes[j].id, 129);
-            if (!len || len > 128) continue;
-            const auto offset = emotes[j].byte_offset, bytes = emotes[j].byte_length;
+        std::array<unsigned, kAppUiMaxEmotes> accepted{};
+        std::array<const char *, kAppUiMaxEmotes> ids{};
+        unsigned count = 0, id_count = 0;
+        const auto *raw = message->text.c_str();
+        const auto raw_length = message->text.view().size();
+        for (unsigned j = 0; j < std::min<unsigned>(emote_count, kAppUiMaxEmotes); ++j) {
+            const auto &candidate = emotes[j];
+            if (!candidate.id || !candidate.text || !candidate.position_valid || !candidate.byte_length) continue;
+            const auto length = strnlen(candidate.id, 129);
+            if (!length || length > 128) continue;
+            const auto offset = candidate.byte_offset, bytes = candidate.byte_length;
             const auto end = static_cast<std::size_t>(offset) + bytes;
-            const auto *raw = message->text.c_str();
-            const auto raw_length = message->text.view().size();
-            if (end > raw_length || strnlen(emotes[j].text, 2049) != bytes ||
-                std::memcmp(raw + offset, emotes[j].text, bytes) ||
+            if (end > raw_length || strnlen(candidate.text, 2049) != bytes ||
+                std::memcmp(raw + offset, candidate.text, bytes) ||
                 (offset && (static_cast<unsigned char>(raw[offset]) & 0xC0) == 0x80) ||
                 (end < raw_length && (static_cast<unsigned char>(raw[end]) & 0xC0) == 0x80)) continue;
             bool overlap = false;
-            for (unsigned k = 0; k < meta->count; ++k)
-                if (offset < meta->offsets[k] + meta->lengths[k] && meta->offsets[k] < end) overlap = true;
-            if (overlap) continue;
-            std::memcpy(meta->ids[meta->count], emotes[j].id, len + 1);
-            meta->offsets[meta->count] = offset;
-            meta->lengths[meta->count] = bytes;
-            ++meta->count;
+            for (unsigned k = 0; k < count; ++k) {
+                const auto &prior = emotes[accepted[k]];
+                overlap |= offset < prior.byte_offset + prior.byte_length && prior.byte_offset < end;
+            }
+            if (!overlap) accepted[count++] = j;
         }
-        if (meta && !meta->count) { heap_caps_free(meta); return; }
-        if (meta) update_emote_metrics(*meta);
+        if (emote_count && !count) return;
+        std::sort(accepted.begin(), accepted.begin() + count,
+            [&](unsigned a, unsigned b) { return emotes[a].byte_offset < emotes[b].byte_offset; });
+        for (unsigned j = 0; j < count; ++j) {
+            const auto *id = emotes[accepted[j]].id;
+            unsigned key = 0;
+            while (key < id_count && std::strcmp(ids[key], id)) ++key;
+            if (key == id_count) ids[id_count++] = id;
+        }
+        EmoteRow *meta = nullptr;
+        if (count) {
+            const auto bytes = sizeof(EmoteRow) + count * (sizeof(std::uint16_t) + sizeof(EmoteSpan)) + id_count * 129;
+            auto *memory = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!memory) return;
+            std::memset(memory, 0, bytes);
+            meta = new (memory) EmoteRow(); meta->count = count; meta->id_count = id_count;
+            for (unsigned j = 0; j < count; ++j) {
+                new (meta->advances() + j) std::uint16_t(0);
+                new (meta->spans() + j) EmoteSpan();
+            }
+            auto *keys = reinterpret_cast<char *>(meta->spans() + count);
+            for (unsigned key = 0; key < id_count; ++key) std::strcpy(keys + key * 129, ids[key]);
+            for (unsigned j = 0; j < count; ++j) {
+                const auto &input = emotes[accepted[j]]; auto &span = meta->spans()[j];
+                span.offset = input.byte_offset; span.length = input.byte_length;
+                while (std::strcmp(ids[span.id], input.id)) ++span.id;
+            }
+            update_emote_metrics(*meta);
+        }
         std::int32_t old_top = 0;
         const auto old_first = first_visible(&old_top);
         const auto old_offset = scroll_y - old_top;
@@ -2456,15 +2628,12 @@ void app_ui_set_message_emotes(const char *channel_id, const char *message_id,
         layout[i].emotes = meta;
         const auto old_height = layout[i].height;
         layout[i].height = measure_message(*message, meta, &layout[i].author_height);
-        const auto delta = layout[i].height - old_height;
-        total_height += delta;
+        const auto delta = layout[i].height - old_height; total_height += delta;
         if (store->paused()) {
             if (i < old_first) scroll_y += delta;
             else if (i == old_first) scroll_y = old_top + std::min<std::int32_t>(old_offset, layout[i].height - 1);
         }
-        ++layout[i].revision;
-        invalidate_sprite(layout[i].sequence);
-        layout_dirty = true;
+        ++layout[i].revision; invalidate_sprite(layout[i].sequence); layout_dirty = true;
         return;
     }
 }
@@ -2748,8 +2917,8 @@ AppUiStats app_ui_stats() {
     result.moderation_state = moderation_result.state;
     for (const auto &row : rows) {
         if (!row.sequence || lv_obj_has_flag(row.button, LV_OBJ_FLAG_HIDDEN)) continue;
-        for (const auto *image : row.images)
-            if (image && !lv_obj_has_flag(image, LV_OBJ_FLAG_HIDDEN)) ++result.visible_emote_images;
+        if (row.media) for (unsigned i = 0; i < row.media->count; ++i)
+            if (row.media->visible[i] && row.media->frames[i]) ++result.visible_emote_images;
     }
     return result;
 }

@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <new>
 #include <string>
 #include <utility>
 
@@ -79,6 +80,9 @@ QueueHandle_t moderation_results = nullptr;
 // when ordinary large malloc() calls are configured to prefer external RAM.
 StaticQueue_t event_queue_control;
 std::uint8_t* event_queue_storage = nullptr;
+// Only the Twitch worker writes this producer scratch once it starts. Keep
+// expanded positional metadata out of its limited internal-memory stack.
+TwitchEvent* producer_event = nullptr;
 constexpr UBaseType_t kEventQueueLength = 32;
 portMUX_TYPE state_mux = portMUX_INITIALIZER_UNLOCKED;
 TwitchStatus visible_state{};
@@ -165,6 +169,11 @@ bool array_contains(const cJSON* array, const char* value) {
 void emit(TwitchEvent& event) {
     if (events && xQueueSend(events, &event, 0) != pdTRUE) ++queue_drops;
 }
+TwitchEvent& reset_producer_event() {
+    // Default construction in place does not materialize a large stack value.
+    producer_event->~TwitchEvent();
+    return *new (producer_event) TwitchEvent;
+}
 void state_message(const char* text) {
     bool changed = false;
     portENTER_CRITICAL(&state_mux);
@@ -173,8 +182,8 @@ void state_message(const char* text) {
         changed = true;
     }
     portEXIT_CRITICAL(&state_mux);
-    if (changed) {
-        TwitchEvent event;
+    if (changed && producer_event) {
+        auto& event = reset_producer_event();
         event.kind = TwitchEventKind::Status;
         copy_text(event.text, text);
         event.connected = wifi_connected.load();
@@ -216,7 +225,7 @@ void set_chat_state(bool value) {
     portEXIT_CRITICAL(&state_mux);
 }
 void gap(const char* reason) {
-    TwitchEvent event;
+    auto& event = reset_producer_event();
     event.kind = TwitchEventKind::Gap;
     copy_text(event.text, reason);
     copy_exact(event.channel_id, broadcaster_id);
@@ -798,8 +807,8 @@ Validation validate_account(bool may_refresh = true) {
     copy_exact(visible_state.channel, target);
     copy_exact(visible_state.broadcaster_id, broadcaster_id);
     portEXIT_CRITICAL(&state_mux);
-    TwitchEvent event;
     emote_cache_set_channel(broadcaster_id);
+    auto& event = reset_producer_event();
     event.kind = TwitchEventKind::Authenticated;
     copy_exact(event.user_id, account_id); copy_exact(event.channel_id, broadcaster_id);
     copy_exact(event.display_name, login); copy_text(event.text, target); event.connected = true;
@@ -817,7 +826,7 @@ void login_begin() {
     auto* json = cJSON_ParseWithLength(response.body.c_str(), response.body.size() + 1);
     const int expiry = int_value(json, "expires_in");
     poll_seconds = std::clamp(int_value(json, "interval", 5), 1, 60);
-    TwitchEvent event;
+    auto& event = reset_producer_event();
     event.kind = TwitchEventKind::Login;
     const bool url_valid = forearm::normalize_public_device_url(string_value(json, "verification_uri_complete"), event.verification_url, sizeof(event.verification_url)) ||
         forearm::normalize_public_device_url(string_value(json, "verification_uri"), event.verification_url, sizeof(event.verification_url));
@@ -1052,7 +1061,7 @@ void process_frame(RawFrame& frame) {
     } else if (!std::strcmp(kind, "notification") && !duplicate_event(string_value(metadata, "message_id"))) {
         const auto* notification = cJSON_GetObjectItemCaseSensitive(payload, "event");
         const char* type = string_value(metadata, "subscription_type");
-        TwitchEvent event;
+        auto& event = reset_producer_event();
         bool recognized = true;
         const bool ids_ok = copy_exact(event.channel_id, string_value(notification, "broadcaster_user_id"));
         if (!std::strcmp(type, "channel.chat.message")) {
@@ -1071,22 +1080,18 @@ void process_frame(RawFrame& frame) {
             forearm::MessageFragmentCursor fragment_cursor(string_value(message, "text"), std::strlen(event.text));
             const auto* fragments = cJSON_GetObjectItemCaseSensitive(message, "fragments");
             const cJSON* fragment = nullptr;
+            unsigned native_count = 0;
             cJSON_ArrayForEach(fragment, fragments) {
                 const auto range = fragment_cursor.consume(string_value(fragment, "text"));
-                if (event.emote_count == 8) continue;
                 if (std::strcmp(string_value(fragment, "type"), "emote")) continue;
                 const auto* emote = cJSON_GetObjectItemCaseSensitive(fragment, "emote");
-                auto& output = event.emotes[event.emote_count];
-                if (copy_exact(output.id, string_value(emote, "id")) && *output.id &&
-                    copy_exact(output.text, string_value(fragment, "text")) && *output.text) {
-                    output.byte_offset = range.byte_offset; output.byte_length = range.byte_length;
-                    output.position_valid = range.position_valid;
-                    ++event.emote_count;
-                }
+                forearm::append_native_emote(event.text, string_value(emote, "id"),
+                    string_value(fragment, "text"), range, event.emotes, native_count);
             }
             if (!cJSON_IsArray(fragments) || !fragment_cursor.complete())
-                for (unsigned i = 0; i < event.emote_count; ++i) event.emotes[i].position_valid = false;
-            event.emote_count = emote_cache_collect(event.channel_id, event.text, event.emotes, event.emote_count);
+                native_count = 0;
+            event.emote_count = emote_cache_collect(event.channel_id, event.text, event.emotes,
+                native_count, forearm::kMaxMediaOccurrences);
             const auto* badges = cJSON_GetObjectItemCaseSensitive(notification, "badges");
             const cJSON* badge = nullptr;
             // Prioritize roles/subscription before generic channel badge details.
@@ -1354,6 +1359,9 @@ bool twitch_start() {
     const auto token_nvs = nvs_flash_init_partition("tokens");
     if (token_nvs != ESP_OK) { startup_failure("token NVS", token_nvs); return false; }
     state_message("Network worker starting");
+    producer_event = static_cast<TwitchEvent*>(heap_caps_malloc(
+        sizeof(TwitchEvent), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (producer_event) new (producer_event) TwitchEvent;
     commands = xQueueCreate(3, sizeof(Command));
     event_queue_storage = static_cast<std::uint8_t*>(heap_caps_malloc(
         kEventQueueLength * sizeof(TwitchEvent), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -1361,7 +1369,7 @@ bool twitch_start() {
         kEventQueueLength, sizeof(TwitchEvent), event_queue_storage, &event_queue_control);
     frames = xQueueCreate(8, sizeof(RawFrame));
     moderation_results = xQueueCreate(1, sizeof(forearm::ModerationResult));
-    if (commands && events && frames && moderation_results) {
+    if (producer_event && commands && events && frames && moderation_results) {
         if (xTaskCreatePinnedToCore(worker, "twitch", 20480, nullptr, 3, nullptr, 0) == pdPASS) return true;
         startup_failure("worker task allocation", ESP_ERR_NO_MEM);
     } else {
@@ -1372,6 +1380,8 @@ bool twitch_start() {
     if (frames) vQueueDelete(frames);
     if (moderation_results) vQueueDelete(moderation_results);
     heap_caps_free(event_queue_storage); event_queue_storage = nullptr;
+    if (producer_event) producer_event->~TwitchEvent();
+    heap_caps_free(producer_event); producer_event = nullptr;
     commands = events = frames = moderation_results = nullptr;
     return false;
 }
@@ -1427,7 +1437,8 @@ bool twitch_next_event(TwitchEvent& event, std::uint32_t timeout_ms) {
     forearm::ModerationResult result;
     if (moderation_results && xQueueReceive(moderation_results, &result, 0) == pdTRUE) {
         portENTER_CRITICAL(&state_mux); moderation_ledger.finish(result.request_id, result.session_generation); portEXIT_CRITICAL(&state_mux);
-        event = TwitchEvent{}; event.kind = TwitchEventKind::ModerationResult; event.moderation = result; return true;
+        event.~TwitchEvent(); new (&event) TwitchEvent;
+        event.kind = TwitchEventKind::ModerationResult; event.moderation = result; return true;
     }
     return events && xQueueReceive(events, &event, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
 }

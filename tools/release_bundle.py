@@ -15,10 +15,36 @@ IMAGES = {0x0: 'bootloader.bin', 0x8000: 'partition-table.bin',
 VERSION = re.compile(r'\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?')
 HOST_PATH = re.compile(rb'/(?:Users|home)/[^/\s\x00]+/')
 HOST_METADATA_PARTS = {'__macosx', 'thumbs.db', 'desktop.ini'}
+CUSTOM_CA_SOURCE = 'LICENSES/esp-idf-5.3.6/ca-source/forearm-roots.pem'
+CUSTOM_CA_INPUT = 'project/' + CUSTOM_CA_SOURCE
+CUSTOM_CA_MPL = 'LICENSES/firmware-5.3.6/MPL-2.0.txt'
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def verify_custom_ca_source(audit, entries):
+    """Bind the reviewed custom trust store to the exact distributed PEM bytes."""
+    sources = audit.get('ca_sources', [])
+    bundles = audit.get('ca_bundles', [])
+    if (not isinstance(sources, list) or not isinstance(bundles, list) or
+            any(not isinstance(record, dict) for record in sources + bundles)):
+        raise ValueError('Invalid custom certificate audit records')
+    custom = [record for record in sources if record.get('path') == CUSTOM_CA_INPUT]
+    declared = (custom or CUSTOM_CA_SOURCE in audit.get('license_files', []) or
+                any(record.get('profile') == 'forearm-roots-custom-only'
+                    for record in bundles))
+    if not declared:
+        return
+    if (len(custom) != 1 or not isinstance(custom[0].get('sha256'), str) or
+            not re.fullmatch(r'[a-f0-9]{64}', custom[0]['sha256'])):
+        raise ValueError('Custom certificate source audit binding is missing or ambiguous')
+    if any(name not in audit.get('license_files', []) or name not in entries
+           for name in (CUSTOM_CA_SOURCE, CUSTOM_CA_MPL)):
+        raise ValueError('Custom certificate PEM and MPL evidence must be distributed')
+    if digest(entries[CUSTOM_CA_SOURCE]) != custom[0]['sha256']:
+        raise ValueError('Distributed custom certificate PEM differs from audited source')
 
 
 def license_path(name):
@@ -156,6 +182,7 @@ def verify_bundle(path):
         raise ValueError('License SDK version differs from release')
     if not audit.get('license_files') or any(name not in entries or not name.startswith('LICENSES/') for name in audit['license_files']):
         raise ValueError('Required license files are missing from the package')
+    verify_custom_ca_source(audit, entries)
     return manifest
 
 
@@ -210,6 +237,7 @@ def package(source, build, license_manifest, version, output):
         entries[name] = contained(source, name).read_bytes()
     for name, path in sorted(tracked_licenses.items()):
         entries[name] = path.read_bytes()
+    verify_custom_ca_source(licenses, entries)
     entries['license-manifest.json'] = (json.dumps(licenses, indent=2, sort_keys=True) + '\n').encode()
     entries['README_FIRST.md'] = contained(source, 'docs/installing.md').read_bytes()
     manifest = {'schema_version': 1, 'version': version, 'release_tag': 'v' + version,

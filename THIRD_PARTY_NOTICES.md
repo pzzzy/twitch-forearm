@@ -79,15 +79,13 @@ GCC Runtime Library Exception3.1, and the target is compiled through an eligible
 GCC process. LLVM PSTL headers retain their Apache/LLVM exception. Those runtime
 licenses do not relicense independent application code as GPL.
 
-The embedded Mozilla CA-store data uses **MPL-2.0**. Its exact unmodified source
-is distributed in [`ca-source/cacrt_all.pem`](LICENSES/esp-idf-5.3.6/ca-source/cacrt_all.pem),
-alongside the Espressif [`cacrt_local.pem`](LICENSES/esp-idf-5.3.6/ca-source/cacrt_local.pem)
-supplement (SDK Apache-2.0 default), the full
-[MPL](LICENSES/firmware-5.3.6/MPL-2.0.txt), and
-[pinned provenance](LICENSES/firmware-5.3.6/provenance.json). The build converts
-the public PEM certificates into subject/public-key records using the pinned
-SDK generator; original source remains available for use and modification under
-its respective licenses. Private/custom certificate inputs are not covered.
+The embedded Mozilla CA-store data uses **MPL-2.0**. The package includes the
+[exact public PEM](LICENSES/esp-idf-5.3.6/ca-source/forearm-roots.pem) and the
+[full license text](LICENSES/firmware-5.3.6/MPL-2.0.txt). The pinned ESP-IDF
+generator converts this reviewed Espressif snapshot into subject/public-key
+records. The binary uses this input exclusively. The PEM remains available
+for use and modification under MPL-2.0. See the
+[pinned provenance](LICENSES/firmware-5.3.6/provenance.json).
 
 See the [binary coverage instructions](LICENSES/firmware-5.3.6/README.md) for
 review/update procedure. ESP-IDF's official starting inventory is its

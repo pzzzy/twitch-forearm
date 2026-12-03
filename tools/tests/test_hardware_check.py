@@ -41,9 +41,9 @@ class HardwareFixtureTests(unittest.TestCase):
         # The non-ASCII prefix makes a codepoint index incorrect here.
         self.assertNotEqual(start, len(encoded[:start].decode()))
 
-    def test_over_capacity_fixture_has_ten_distinct_exact_occurrences(self):
+    def test_dense_fixture_has_twenty_four_distinct_exact_occurrences(self):
         fixture = hardware_check.capacity_emote_fixture()
-        self.assertEqual(len(fixture['emotes']), 10)
+        self.assertEqual(len(fixture['emotes']), 24)
         encoded = fixture['text'].encode()
         positions = []
         for emote in fixture['emotes']:
@@ -51,8 +51,7 @@ class HardwareFixtureTests(unittest.TestCase):
             self.assertEqual(encoded[offset:offset+length], b'Kappa')
             self.assertTrue(emote['position_valid'])
             positions.append(offset)
-        self.assertEqual(len(set(positions)), 10)
-        self.assertEqual(len(fixture['emotes'][:8]), 8)
+        self.assertEqual(len(set(positions)), 24)
         self.assertLessEqual(len(json.dumps({'cmd': 'message', 'id': 1, **fixture}).encode()), 3000)
 
     def test_unsupported_name_reference_changes_only_display_name(self):

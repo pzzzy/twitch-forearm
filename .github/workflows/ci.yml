@@ -39,6 +39,7 @@ jobs:
           cmake -S core -B build/core -DCMAKE_BUILD_TYPE=Debug
           cmake --build build/core
           ctest --test-dir build/core --output-on-failure
+          python tools/tests_emote_transport/run_host.py
       - name: Test setup and USB helper without hardware
         run: |
           python -m unittest discover -s tools/tests -v
@@ -97,6 +98,7 @@ jobs:
           python firmware/components/forearm_panel/tests/run_host.py
           python tools/tests_ui/run_host.py
           python tools/tests_startup/run_host.py
+          python tools/tests_emote_transport/run_gzip_host.py
       - name: Audit exact network firmware license inputs
         id: license_audit
         if: ${{ !cancelled() && matrix.network == 'ON' && steps.build.outcome == 'success' }}

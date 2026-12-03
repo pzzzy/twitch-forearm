@@ -14,14 +14,14 @@ target uses an eligible GCC compilation process. LLVM PSTL headers retain the
 Apache/LLVM exception. Newlib and Xtensa/Tensilica/Cadence notices are retained
 separately. These licenses do not relicense the application as GPL.
 
-The converted Mozilla CA store uses MPL-2.0. Its exact unmodified source is
-provided at `../esp-idf-5.3.6/ca-source/cacrt_all.pem`, together with Espressif's
-`cacrt_local.pem` supplement (SDK Apache-2.0 default). Corresponding public source
-URLs and hashes are in `provenance.json`. The SDK commit is
-`79e3454c68248bd7d881721c9b2e94561378a8ce`. Conversion changes only representation
-to subject/public-key records via the pinned SDK generator. The original PEM
-sources remain available under their respective licenses; recipients can use
-and modify the MPL-covered source under MPL-2.0. Custom CA inputs are not covered.
+The converted Mozilla CA store uses MPL-2.0. Its exact input is
+[`forearm-roots.pem`](../esp-idf-5.3.6/ca-source/forearm-roots.pem), copied
+verbatim from [Espressif's 5.3 branch update](https://github.com/espressif/esp-idf/commit/185d88c1d304b3308282a8808a05aa7c21ffd8ce)
+with SHA-256 `fa0df1a0f27229fc469ca1bc3a63c846acb6516d015d134deda55ea9dca44319`.
+The public PEM remains available under MPL-2.0. The ESP-IDF 5.3.6 generator
+converts it to subject/public-key records. The audit independently derives the
+binary records from the PEM and checks the emitted bundle and assembly. This
+configuration disables default and deprecated certificate inputs.
 
 After the **final** build, run:
 
@@ -31,7 +31,7 @@ python3 tools/audit_firmware_licenses.py --build-dir PATH --output license-audit
 
 The audit returns nonzero and `complete:false` for missing/changed/unreviewed
 inputs or notices, stale source/header objects, a partial build, an unsupported
-SDK, or custom certificates. It resolves source candidates from both compile
+SDK, or unreviewed certificate inputs. It resolves source candidates from both compile
 databases and obtains actual included headers through Ninja dependency data.
 Prebuilt archives and standalone runtime objects require exact reviewed hashes.
 Five toolchain inputs also have explicit Linux-amd64 variants from the official
