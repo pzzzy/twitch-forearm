@@ -38,7 +38,8 @@ namespace {
 constexpr unsigned kEntries = 64;
 constexpr std::size_t kSourceLimit = 131072;
 constexpr unsigned kDimensionLimit = 128;
-constexpr std::uint32_t kPixelBudget = 512 * 1024;
+constexpr std::uint32_t kPixelBudget = 1024 * 1024;
+static_assert(kPixelBudget == EmoteCacheStats{}.decoded_budget_bytes, "Report the actual decoded-pixel cap");
 using State = forearm::MediaCacheState;
 struct Animation {
     lv_img_dsc_t frames[32]{};
@@ -78,6 +79,7 @@ int active_catalog = -1, building_catalog = -1;
 char desired_channel[33]{};
 unsigned catalog_generation = 0, building_generation = 0, catalog_phase = 0;
 std::int64_t catalog_due_ms = 0, catalog_retry_after_ms = 0;
+forearm::EmoteCatalogRetry catalog_retry;
 
 std::int64_t now_ms() { return esp_timer_get_time() / 1000; }
 bool valid_id(const char* id) {
@@ -238,17 +240,27 @@ Download download(const char* id, bool animate = true) {
 
 // Caller owns cache_mux. Ready entries with zero leases have already had their
 // LVGL decoder retired by the UI owner. Never free heap memory inside the lock.
-const std::uint8_t* retire_locked(Entry& entry) {
-    const auto* pixels = entry.descriptor.data;
+struct RetiredMemory {
+    const std::uint8_t* pixels = nullptr;
+    unsigned char* seed = nullptr;
+};
+void free_retired(RetiredMemory memory) {
+    heap_caps_free(const_cast<std::uint8_t*>(memory.pixels));
+    heap_caps_free(memory.seed);
+}
+RetiredMemory retire_locked(Entry& entry) {
+    const RetiredMemory memory{entry.descriptor.data, entry.seeded_png};
     if (entry.slot.state == State::Ready) {
         statistics.decoded_bytes -= entry.descriptor.data_size;
         --statistics.ready; ++statistics.evicted; ++statistics.generation;
     }
     entry.animation = nullptr;
     entry.descriptor = {};
+    entry.seeded_png = nullptr;
+    entry.seeded_bytes = 0;
     entry.slot = {};
     entry.id[0] = 0;
-    return pixels;
+    return memory;
 }
 bool reserve_pixels(std::uint32_t bytes) {
     for (;;) {
@@ -256,9 +268,9 @@ bool reserve_pixels(std::uint32_t bytes) {
         const bool fits = statistics.decoded_bytes + bytes <= kPixelBudget;
         const auto victim = fits ? -1 : forearm::media_cache_victim(kEntries,
             [](unsigned i) -> const forearm::MediaCacheSlot& { return entries[i].slot; }, true);
-        const auto* pixels = victim >= 0 ? retire_locked(entries[victim]) : nullptr;
+        const auto retired = victim >= 0 ? retire_locked(entries[victim]) : RetiredMemory{};
         portEXIT_CRITICAL(&cache_mux);
-        heap_caps_free(const_cast<std::uint8_t*>(pixels));
+        free_retired(retired);
         if (fits) return true;
         if (victim < 0) return false; // All remaining assets are leased.
     }
@@ -431,6 +443,22 @@ void add_catalog_emote(void* context, const forearm::CatalogEmote& emote) {
 
 bool fetch_catalog(Catalog& catalog, bool global, bool* has_channel_set = nullptr) {
     close_asset_transport();
+    const auto started = now_ms();
+    const auto deadline = started + 15000;
+    struct Activity {
+        std::int64_t started;
+        explicit Activity(std::int64_t now) : started(now) {
+            portENTER_CRITICAL(&cache_mux); statistics.catalog_active = true; portEXIT_CRITICAL(&cache_mux);
+        }
+        ~Activity() {
+            const auto elapsed = static_cast<std::uint32_t>(now_ms() - started);
+            portENTER_CRITICAL(&cache_mux);
+            statistics.catalog_active = false;
+            statistics.last_catalog_ms = elapsed;
+            statistics.max_catalog_ms = std::max(statistics.max_catalog_ms, elapsed);
+            portEXIT_CRITICAL(&cache_mux);
+        }
+    } activity(started);
     if (has_channel_set) *has_channel_set = false;
     char url[128];
     if (global) std::strcpy(url, "https://7tv.io/v3/emote-sets/global");
@@ -444,15 +472,16 @@ bool fetch_catalog(Catalog& catalog, bool global, bool* has_channel_set = nullpt
     if (!client) return false;
     bool okay = false;
     portENTER_CRITICAL(&cache_mux); ++statistics.catalog_fetches; portEXIT_CRITICAL(&cache_mux);
-    if (esp_http_client_open(client, 0) == ESP_OK) {
+    if (esp_http_client_open(client, 0) == ESP_OK && now_ms() < deadline) {
+        esp_http_client_set_timeout_ms(client, std::clamp<std::int64_t>(deadline - now_ms(), 1, 4000));
         const auto content_length = esp_http_client_fetch_headers(client);
         const auto status = esp_http_client_get_status_code(client);
-        if (!global && status == 404) okay = true; // No 7TV account: globals still work.
-        if (status == 200 && content_length >= -1 && content_length <= 4 * 1024 * 1024) {
+        if (!global && status == 404 && now_ms() < deadline) okay = true; // No 7TV account: globals still work.
+        if (status == 200 && content_length >= -1 && content_length <= 4 * 1024 * 1024 && now_ms() < deadline) {
             forearm::SevenTvCatalogReader parser(add_catalog_emote, &catalog, global);
             char chunk[1024]; bool complete = false, valid = true;
-            const auto deadline = now_ms() + 15000;
             while (valid && now_ms() < deadline) {
+                esp_http_client_set_timeout_ms(client, std::clamp<std::int64_t>(deadline - now_ms(), 1, 4000));
                 const auto got = esp_http_client_read(client, chunk, sizeof(chunk));
                 if (got < 0) break;
                 if (got > 0) valid = parser.feed(chunk, got);
@@ -460,7 +489,7 @@ bool fetch_catalog(Catalog& catalog, bool global, bool* has_channel_set = nullpt
                 if (!got) break;
                 vTaskDelay(pdMS_TO_TICKS(1));
             }
-            okay = complete && valid && parser.finish();
+            okay = complete && valid && now_ms() <= deadline && parser.finish();
             if (okay && has_channel_set) *has_channel_set = parser.has_channel_set();
         }
         if (status == 429 || headers.retry_after_seconds)
@@ -470,6 +499,15 @@ bool fetch_catalog(Catalog& catalog, bool global, bool* has_channel_set = nullpt
     esp_http_client_cleanup(client);
     if (!okay) { portENTER_CRITICAL(&cache_mux); ++statistics.catalog_failures; portEXIT_CRITICAL(&cache_mux); }
     return okay;
+}
+
+// Caller holds cache_mux. Keep the old catalog authoritative on failure and
+// back off the whole transaction; a valid empty channel set counts as success.
+void schedule_catalog_refresh(bool complete) {
+    const auto delay = catalog_retry.complete(complete);
+    catalog_due_ms = now_ms() + delay;
+    statistics.catalog_consecutive_failures = catalog_retry.failures();
+    statistics.catalog_retry_delay_ms = static_cast<std::uint32_t>(delay);
 }
 
 void catalog_step(const TwitchStatus& network) {
@@ -535,7 +573,7 @@ void catalog_step(const TwitchStatus& network) {
         if (generation == catalog_generation) {
             statistics.catalog_ready = previous->global_ready || previous->channel_ready;
             statistics.catalog_channel_matched = previous->channel_ready && previous->channel_set && *previous->channel;
-            catalog_due_ms = now_ms() + 60000;
+            schedule_catalog_refresh(false);
         } else catalog_due_ms = 0;
         building_catalog = -1; catalog_phase = 0;
         portEXIT_CRITICAL(&cache_mux);
@@ -555,7 +593,7 @@ void catalog_step(const TwitchStatus& network) {
         statistics.catalog_ready = catalog.global_ready || catalog.channel_ready;
         statistics.catalog_channel_matched = catalog.channel_ready && catalog.channel_set && *catalog.channel;
         statistics.catalog_truncated += catalog.skipped;
-        catalog_due_ms = now_ms() + ((catalog.global_fetched && catalog.channel_fetched) ? 15 * 60 * 1000LL : 60000);
+        schedule_catalog_refresh(catalog.global_fetched && catalog.channel_fetched);
     } else catalog_due_ms = 0;
     building_catalog = -1; catalog_phase = 0;
     portEXIT_CRITICAL(&cache_mux);
@@ -723,7 +761,7 @@ bool emote_cache_request(const char* id) {
     const auto now = now_ms();
     int chosen = -1;
     bool matched = false, already = false;
-    const std::uint8_t* retired = nullptr;
+    RetiredMemory retired;
     portENTER_CRITICAL(&cache_mux);
     for (unsigned i = 0; i < kEntries; ++i) {
         auto& entry = entries[i];
@@ -750,7 +788,7 @@ bool emote_cache_request(const char* id) {
     }
     if (!already && chosen < 0 && !matched) ++statistics.rejected;
     portEXIT_CRITICAL(&cache_mux);
-    heap_caps_free(const_cast<std::uint8_t*>(retired));
+    free_retired(retired);
     if (already) return true;
     if (chosen < 0) return false;
     const auto slot = static_cast<std::uint8_t>(chosen);
@@ -853,6 +891,8 @@ void emote_cache_set_channel(const char* channel) {
     if (value != desired_channel) {
         std::memcpy(desired_channel, value.data(), value.size()); desired_channel[value.size()] = 0;
         ++catalog_generation; catalog_due_ms = 0;
+        catalog_retry.reset();
+        statistics.catalog_consecutive_failures = 0; statistics.catalog_retry_delay_ms = 0;
         ++statistics.catalog_generation;
         statistics.catalog_channel_matched = false;
     }
@@ -890,7 +930,7 @@ bool emote_cache_seed_png(const char* id, const std::uint8_t* png, std::size_t b
     std::memcpy(copy, png, bytes);
     int matching = -1;
     bool enqueue = false;
-    const std::uint8_t* retired = nullptr;
+    RetiredMemory retired;
     portENTER_CRITICAL(&cache_mux);
     for (unsigned i = 0; i < kEntries; ++i) {
         const auto state = entries[i].slot.state;
@@ -915,7 +955,7 @@ bool emote_cache_seed_png(const char* id, const std::uint8_t* png, std::size_t b
         }
     }
     portEXIT_CRITICAL(&cache_mux);
-    heap_caps_free(const_cast<std::uint8_t*>(retired));
+    free_retired(retired);
     if (copy) { heap_caps_free(copy); return false; }
     if (!enqueue) return true;
     const auto slot = static_cast<std::uint8_t>(chosen);

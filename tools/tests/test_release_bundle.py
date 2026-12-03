@@ -152,6 +152,61 @@ class ReleaseBundleTests(unittest.TestCase):
         with self.assertRaises((ValueError, KeyError, zipfile.BadZipFile)):
             release_bundle.verify_bundle(path)
 
+    def add_custom_ca_fixture(self):
+        source = release_bundle.CUSTOM_CA_SOURCE
+        mpl = release_bundle.CUSTOM_CA_MPL
+        for name, content in ((source, b'Exact synthetic custom trust PEM\n'),
+                              (mpl, b'Synthetic MPL evidence\n')):
+            path = self.fixture.source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        self.fixture.commit()
+        self.fixture.write_app()
+        self.fixture.refresh_audit_hashes()
+        self.fixture.audit['license_files'].extend([source, mpl])
+        self.fixture.audit['ca_sources'] = [{'path': release_bundle.CUSTOM_CA_INPUT,
+            'sha256': sha256((self.fixture.source / source).read_bytes())}]
+        self.fixture.audit['ca_bundles'] = [{'profile': 'forearm-roots-custom-only'}]
+        self.fixture.save_audit()
+
+    def test_custom_ca_source_and_mpl_are_distributed_and_hash_bound(self):
+        self.add_custom_ca_fixture()
+        package = self.fixture.package()
+        release_bundle.verify_bundle(package)
+        with zipfile.ZipFile(package) as archive:
+            pem = archive.read(release_bundle.CUSTOM_CA_SOURCE)
+            audit = json.loads(archive.read('license-manifest.json'))
+            self.assertEqual(sha256(pem), audit['ca_sources'][0]['sha256'])
+            self.assertIn(release_bundle.CUSTOM_CA_MPL, archive.namelist())
+
+    def test_custom_ca_changed_after_audit_cannot_be_packaged(self):
+        self.add_custom_ca_fixture()
+        (self.fixture.source / release_bundle.CUSTOM_CA_SOURCE).write_bytes(b'Changed PEM after audit\n')
+        self.fixture.commit()
+        self.fixture.write_app()
+        self.fixture.refresh_audit_hashes()
+        with self.assertRaisesRegex(ValueError, 'differs from audited source'):
+            self.fixture.package()
+
+    def test_custom_ca_rewrite_is_rejected_even_with_fresh_zip_checksums(self):
+        self.add_custom_ca_fixture()
+        self.reject_modified(lambda entries: entries.__setitem__(
+            release_bundle.CUSTOM_CA_SOURCE, b'Different PEM with recomputed ZIP checksums\n'))
+
+    def test_custom_ca_requires_unique_source_binding_and_mpl_evidence(self):
+        self.add_custom_ca_fixture()
+        self.fixture.audit['ca_sources'] *= 2
+        self.fixture.save_audit()
+        self.reject_package()
+        self.fixture.audit['ca_sources'] = []
+        self.fixture.save_audit()
+        self.reject_package()
+        self.fixture.audit['ca_sources'] = [{'path': release_bundle.CUSTOM_CA_INPUT,
+            'sha256': sha256((self.fixture.source / release_bundle.CUSTOM_CA_SOURCE).read_bytes())}]
+        self.fixture.audit['license_files'].remove(release_bundle.CUSTOM_CA_MPL)
+        self.fixture.save_audit()
+        self.reject_package()
+
     def test_reviewed_images_package_deterministically_and_verify_independently(self):
         first = self.fixture.package('one')
         second = self.fixture.package('two')

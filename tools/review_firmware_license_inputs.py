@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 import re
 
-from audit_firmware_licenses import Inputs, PROJECT, sha256
+from audit_firmware_licenses import CUSTOM_CA_BUNDLE, CUSTOM_CA_INPUT, CUSTOM_CA_SOURCE, Inputs, PROJECT, sha256
 
 BASE = "LICENSES/firmware-5.3.6/"
 SDK = "LICENSES/esp-idf-5.3.6/"
@@ -32,7 +32,13 @@ SPDX = {
 }
 
 
-def classify(name: str, path: Path, text: str):
+def classify(name: str, path: Path, text: str, custom_ca: bool = False):
+    if name == CUSTOM_CA_INPUT:
+        return "MPL-2.0", {BASE + "MPL-2.0.txt", CUSTOM_CA_SOURCE}, "Reviewed Mozilla-derived custom trust store; exact original PEM supplied"
+    if name == CUSTOM_CA_BUNDLE or (custom_ca and name == "build/x509_crt_bundle.S"):
+        if not custom_ca:
+            raise ValueError("generated custom certificate payload has no reviewed source profile")
+        return "MPL-2.0 AND Apache-2.0", {BASE + "MPL-2.0.txt", APACHE, CUSTOM_CA_SOURCE}, "Pinned Espressif generator over exact reviewed Mozilla-derived custom PEM; payload/assembly independently verified"
     identifiers = sorted(set(value.strip() for value in re.findall(r"SPDX-License-Identifier:\s*([^\n\r*]+)", text)))
     if identifiers:
         files = set()
@@ -95,12 +101,12 @@ def main():
     unknown = []
     counts = Counter()
     for name, path in sorted(inputs.paths.items()):
-        text = "" if path.suffix in (".a", ".o") else path.read_text(errors="replace")
+        text = "" if path.suffix in (".a", ".o") or name == CUSTOM_CA_BUNDLE else path.read_text(errors="replace")
         for block in re.findall(r"/\*.*?\*/|(?://[^\n]*\n)+|(?:^#[^\n]*\n)+", text, re.S | re.M):
             if re.search(r"copyright|SPDX-License|licensed? under|permission is hereby|redistribution and use|public domain|free software foundation", block, re.I):
                 blocks[block.strip()].append(name)
         try:
-            license_name, files, basis = classify(name, path, text)
+            license_name, files, basis = classify(name, path, text, CUSTOM_CA_INPUT in inputs.paths)
         except ValueError as error:
             unknown.append({"path": name, "reason": str(error)})
             continue

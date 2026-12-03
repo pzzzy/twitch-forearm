@@ -62,14 +62,15 @@ static void clear() {
             lv_obj_add_flag(child, LV_OBJ_FLAG_HIDDEN);
     }
 }
-static void repeated(unsigned count, const char *id = "square", bool reverse = false) {
+static void repeated(unsigned count, const char *id = "square", bool reverse = false,
+                     const char *message_id = "dense", const char *user_id = "300") {
     std::string text;
     std::vector<AppUiEmote> occurrences;
     for (unsigned i = 0; i < count; ++i) {
         occurrences.push_back({id, "e", static_cast<std::uint16_t>(text.size()), 1, true}); text += "e ";
     }
     if (reverse) std::reverse(occurrences.begin(), occurrences.end());
-    assert(app_ui_append_emotes("100", "dense", "300", "viewer", text.c_str(), occurrences.data(), occurrences.size()));
+    assert(app_ui_append_emotes("100", message_id, user_id, "viewer", text.c_str(), occurrences.data(), occurrences.size()));
 }
 int main() {
     lv_init(); static lv_disp_draw_buf_t buffer;
@@ -141,5 +142,37 @@ int main() {
     app_ui_scroll(-100000); pump(); assert(green_pixels() > 1000 && app_ui_stats().visible_emote_images > 8);
     const auto acquires_settled = acquire_calls; for (unsigned i = 0; i < 20; ++i) { app_ui_scroll(1); pump(8); }
     assert(acquire_calls - acquires_settled < 8 && acquire_calls >= acquires_before);
-    std::puts("Dense inline pixels passed:24/48/80 spans across9sizes, reversed metadata order, cap fallback, bounded image objects, immediate deduplicated demand, stable square arrival and top/bottom tall-row visibility.");
+    // Removed long messages must become compact tombstones rather than retain
+    // several screens of empty height. Repeated deletion is layout-idempotent.
+    clear(); repeated(80, "wide", false, "removed"); pump();
+    assert(app_ui_stats().history_height > 480); app_ui_scroll(300);
+    app_ui_delete_message("100", "removed"); pump();
+    const auto removed = app_ui_stats();
+    assert(removed.retained == 1 && removed.history_height < 100 && removed.scroll_y == 0 &&
+           removed.visible_emote_images == 0 && removed.emote_rows == 0);
+    app_ui_delete_message("100", "removed"); pump();
+    assert(app_ui_stats().history_height == removed.history_height);
+    clear(); const std::string long_text(500, 'W');
+    assert(app_ui_append("100", "plain-removed", "300", "viewer", long_text.c_str())); pump();
+    assert(app_ui_stats().history_height > 480);
+    app_ui_delete_message("100", "plain-removed"); pump(); assert(app_ui_stats().history_height < 100);
+
+    // A batch clear above and below the reader keeps the surviving row at the
+    // same pixel offset while removing old image leases and excess whitespace.
+    clear(); repeated(80, "wide", false, "before-anchor"); pump();
+    const auto first_height = app_ui_stats().history_height;
+    assert(app_ui_append("100", "anchor", "400", "reader", "Keep this row in place."));
+    repeated(80, "wide", false, "after-anchor");
+    for (unsigned i = 0; i < 10; ++i) {
+        const auto id = "following-" + std::to_string(i);
+        assert(app_ui_append("100", id.c_str(), "500", "reader", "Another retained row."));
+    }
+    pump(); app_ui_scroll(first_height + 11); pump(); const auto anchored = app_ui_stats();
+    assert(anchored.anchor_sequence == 2);
+    app_ui_clear_user("100", "300"); pump(); const auto cleared = app_ui_stats();
+    assert(cleared.history_height < anchored.history_height && cleared.anchor_sequence == anchored.anchor_sequence &&
+           cleared.anchor_offset == anchored.anchor_offset && cleared.unread == anchored.unread && cleared.emote_rows == 0);
+    app_ui_clear_channel("100"); pump();
+    assert(app_ui_stats().history_height <= cleared.history_height && app_ui_stats().anchor_sequence == cleared.anchor_sequence);
+    std::puts("Dense inline pixels passed:24/48/80 spans across9sizes, reversed metadata order, cap fallback, bounded image objects, immediate deduplicated demand, stable square arrival, tall-row visibility, compact tombstones and anchored batch clears.");
 }

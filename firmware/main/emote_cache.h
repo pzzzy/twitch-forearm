@@ -18,16 +18,20 @@ struct EmoteCacheStats {
     bool transport_retained = false;
     std::uint32_t bytes = 0;
     std::uint32_t decoded_bytes = 0;
+    std::uint32_t decoded_budget_bytes = 1024 * 1024;
     std::uint32_t generation = 0, evicted = 0, pinned = 0, lease_errors = 0;
     std::uint32_t catalog_generation = 0, catalog_retained = 0;
     std::uint32_t worker_stack_free = 0;
     std::uint32_t animated_ready = 0, animation_frames = 0;
     std::uint32_t catalog_entries = 0, catalog_global_entries = 0, catalog_channel_entries = 0;
     std::uint32_t catalog_fetches = 0, catalog_failures = 0, catalog_truncated = 0;
+    std::uint32_t catalog_retry_delay_ms = 0, catalog_consecutive_failures = 0;
+    std::uint32_t last_catalog_ms = 0, max_catalog_ms = 0;
+    bool catalog_active = false;
     bool catalog_ready = false, catalog_channel_matched = false;
 };
 
-// Sixty-four LRU entries sharing a 512KiB pixel cap. Requests/metrics are
+// Sixty-four LRU entries sharing a 1MiB pixel cap. Requests/metrics are
 // thread-safe. Image leases and release are exclusively on the LVGL UI owner.
 bool emote_cache_init();
 bool emote_cache_request(const char* id);

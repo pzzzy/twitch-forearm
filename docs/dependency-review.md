@@ -1,6 +1,6 @@
 # Dependency and advisory review
 
-Reviewed **2026-11-16** for the **0.6.0-beta.1 candidate** on ESP32-S3.
+Reviewed **2026-12-02** for the **0.6.1-beta.1 candidate** on ESP32-S3.
 This is an applicability assessment of known vendor advisories and the selected
 configuration, not a claim that the software is free of vulnerabilities.
 Repeat it before releases and after dependency, compiler, protocol or decoder
@@ -17,14 +17,16 @@ changes. A successful package scan does not cover native firmware dependencies.
   OpenThread Border Router, ESP-NOW, SmartConfig or WPS service. Default SDK
   support macros alone do not mean a service is exposed; final link maps and
   application initialization were also reviewed.
-- Verified HTTPS/WSS client connections use TLS 1.2 and the SDK CA bundle after
+- Verified HTTPS/WSS client connections use TLS 1.2 and the reviewed public CA bundle after
   time synchronization. TLS 1.3 and DTLS are not enabled in this build. USB
   administration and the host loopback setup service have separate trust bounds.
+  TLS renegotiation and ESP-TLS client session tickets are disabled and checked
+  at configuration time.
 - PNG assets use LVGL's bundled LodePNG 20201017, fixed Twitch/7TV origins and
   a commit-pinned Twemoji CDN path, exact validated IDs, no redirects, at most **32 KiB** compressed source and
   **128 × 128** dimensions checked before decode. Inflate output is capped at
   **133,120 bytes**; text/unknown chunks are not retained and text/ICC metadata
-  limits are 4,096 bytes. Decoded-pixel cache budget is 512 KiB. These bounds reduce
+  limits are 4,096 bytes. Decoded-pixel cache budget is 1 MiB. These bounds reduce
   exposure; they are not a proof of decoder correctness.
 
 These facts were checked against `firmware/sdkconfig.defaults`, the generated
@@ -36,7 +38,6 @@ maps. The final binary license/input audit must still pass for each package.
 All **26** entries currently published in the
 [official ESP-IDF advisory list](https://github.com/espressif/esp-idf/security/advisories)
 were reviewed against their affected versions and feature prerequisites.
-The November 15 recheck returned the same 26 advisory entries.
 The assessment column is this project's inference from those prerequisites
 and its configuration. A disabled feature can become applicable after a change.
 
@@ -98,6 +99,30 @@ and [zero-length ECC-key parsing, fixed in 3.6.7](https://mbed-tls.readthedocs.i
 The client still verifies certificate chains and hostnames; an update is not a
 reason to disable validation. It imports no user-provided CA certificates.
 
+The [3.6.8 release](https://github.com/Mbed-TLS/mbedtls/releases/tag/mbedtls-3.6.8)
+and the 22 November advisories were reviewed against the ESP32-S3 client
+configuration. The [TLS 1.2 buffer-resize issue](https://mbed-tls.readthedocs.io/en/latest/security-advisories/mbedtls-security-advisory-2026-11-vbl_buffer_resize/)
+requires variable buffers and a negotiated maximum-fragment length, neither of
+which this client uses. Session tickets and renegotiation are explicitly off.
+[Wildcard SAN type confusion](https://mbed-tls.readthedocs.io/en/latest/security-advisories/mbedtls-security-advisory-2026-11-wildcard-type-confusion/)
+excludes DNS/IP-only validation; the client supplies an expected DNS hostname.
+TLS 1.3 and server-only issues lack their required protocol paths. ECJPAKE,
+the p256-m driver, CRLs, importing encrypted private keys and the affected
+external DN formatting API are absent from the relevant call paths. The
+curve-policy issue affects 4.1 and later. The software AES paths described in
+the November advisories do not match ESP hardware AES. Powerful local
+side-channel attackers remain outside this network assessment.
+
+The 5.3.6 default root data predates Espressif's trust changes following
+exposure of CA intermediate keys. This firmware embeds only the public Mozilla
+snapshot published on Espressif's maintained 5.3 branch. It omits the
+[superseded AAA root](https://github.com/espressif/esp-idf/commit/185d88c1d304b3308282a8808a05aa7c21ffd8ce)
+and the [deprecated emSign G3 root](https://github.com/espressif/esp-idf/commit/c5b0b96d34a4a2f774909ed4796607388c4f8a79).
+The [license notes](../LICENSES/firmware-5.3.6/README.md) identify the exact
+source. The audit compares it with the generated bundle and the packager binds
+it to the distributed PEM. Default, supplemental and deprecated roots remain
+disabled.
+
 Two qualifications remain explicit:
 
 - [CVE-2025-66442](https://mbed-tls.readthedocs.io/en/latest/security-advisories/mbedtls-security-advisory-2026-03-compiler-induced-constant-time-violations/)
@@ -114,7 +139,8 @@ Two qualifications remain explicit:
   or accepting external session/context blobs.
 
 No additional framework upgrade is required by the applicable findings in this
-review after 5.3.6, the DNS workaround and these configuration restrictions. This
+review after the CA bundle update, the DNS workaround and these configuration
+restrictions. This
 conclusion expires when new advisories or relevant configuration changes appear.
 
 ## LVGL, WebSocket and image decoding
@@ -127,11 +153,11 @@ own hardware qualification. The app uses compiled fonts and bounded copied
 chat; it does not load arbitrary external font files.
 
 The [esp-protocols vendor list](https://github.com/espressif/esp-protocols/security/advisories)
-had two entries:
-[esp_modem string getters](https://github.com/espressif/esp-protocols/security/advisories/GHSA-2j6m-56jw-9mqg)
-and [mDNS decompression](https://github.com/espressif/esp-protocols/security/advisories/GHSA-7fpr-vjw5-2c86).
-Neither component is linked or initialized. Neither is an advisory for the
-pinned WebSocket client. The ESP-IDF WebSocket-*server* advisory above also does
+had three entries:
+[esp_modem string getters](https://github.com/espressif/esp-protocols/security/advisories/GHSA-2j6m-56jw-9mqg),
+[mDNS decompression](https://github.com/espressif/esp-protocols/security/advisories/GHSA-7fpr-vjw5-2c86)
+and [the managed esp_dns component](https://github.com/espressif/esp-protocols/security/advisories/GHSA-6rwr-fjg5-hh5j).
+These components are absent from the linked firmware. The ESP-IDF WebSocket-*server* advisory above also does
 not describe this client transport.
 
 [LodePNG's upstream source/change record](https://github.com/lvandeve/lodepng)
@@ -143,15 +169,15 @@ visible image leases through LVGL source detachment and decoder invalidation;
 only unpinned entries retire. Catalog parsing remains bounded to 512 aliases
 and 4 MiB, with immutable snapshots while readers use them. Host lifecycle tests
 cover retirement and readiness/acquire races; they do not prove decoder safety.
-The 0.6 animation review covers the original GIF87a/89a parser: at most 128 KiB source, 128×128 pixels, 512 source frames, bounded LZW dictionary/stack and expansion work, and a 30-second duration limit in the cache adapter. Decoded animation frames are immutable under the original image lease; at most 32 stored frames / 96 KiB per animation share the 512 KiB pixel budget. Input buffers and the decode workspace live outside task stacks. Resize height strictly decreases until its budget fits, including 1×128 inputs; exhaustive width/height/frame cases check termination and byte bounds. The SDK's unbounded-data LVGL GIF decoder is not used for CDN payloads. Truncation and mutation checks run under ASan/UBSan, and independent compositing comparisons cover palettes, partial frames, transparency and disposal. These tests and bounds reduce exposure rather than proving correctness. Role icons are original vector code with bounded immutable runtime atlases (at most 50 KiB), not externally decoded artwork.
+The 0.6 animation review covers the original GIF87a/89a parser: at most 128 KiB source, 128×128 pixels, 512 source frames, bounded LZW dictionary/stack and expansion work, and a 30-second duration limit in the cache adapter. Decoded animation frames are immutable under the original image lease; at most 32 stored frames / 96 KiB per animation share the 1 MiB pixel budget. Input buffers and the decode workspace live outside task stacks. Resize height strictly decreases until its budget fits, including 1×128 inputs; exhaustive width/height/frame cases check termination and byte bounds. The SDK's unbounded-data LVGL GIF decoder is not used for CDN payloads. Truncation and mutation checks run under ASan/UBSan, and independent compositing comparisons cover palettes, partial frames, transparency and disposal. These tests and bounds reduce exposure rather than proving correctness. Role icons are original vector code with bounded immutable runtime atlases (at most 50 KiB), not externally decoded artwork.
 
-Future formats, providers or arbitrary URLs require separate review. The November 16 recheck found the same 26 published ESP-IDF advisories covered above, zero published LVGL entries and the same two unrelated esp-protocols entries. The primary Mbed TLS advisory index still lists the July 2026 fixes and the documented configuration qualifications above.
+Future formats, providers or arbitrary URLs require separate review.
 
 ## Host and font-tool audit results
 
 The reviewed host requirements are `pyserial==3.5` and `Pillow==13.0.0` on
 Python 3.11 or newer. `pip-audit 2.10.1` reported no known findings for those two
-installed requirements in the November 16 recheck. The same day's separate
+installed requirements in the December 2 recheck. The separate
 `fonttools==4.60.2` audit also reported no known findings. `npm audit` for the pinned font-tool lock reported
 zero findings across 11 dependencies. These results are time- and database-bound;
 they do not assess the SDK, C decoders, radio firmware, application logic or

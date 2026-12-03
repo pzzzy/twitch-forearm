@@ -44,6 +44,24 @@ struct FakeTransport {
 };
 
 int main() {
+    CHECK(forearm::emote_catalog_retry_ms(0) == 60000);
+    CHECK(forearm::emote_catalog_retry_ms(1) == 60000);
+    CHECK(forearm::emote_catalog_retry_ms(2) == 120000);
+    CHECK(forearm::emote_catalog_retry_ms(3) == 240000);
+    CHECK(forearm::emote_catalog_retry_ms(4) == 480000);
+    CHECK(forearm::emote_catalog_retry_ms(5) == 900000);
+    CHECK(forearm::emote_catalog_retry_ms(1000000) == 900000);
+    CHECK(forearm::emote_catalog_retry_ms(std::numeric_limits<unsigned>::max()) == 900000);
+    forearm::EmoteCatalogRetry catalog_retry;
+    const std::int64_t retries[] = {60000, 120000, 240000, 480000, 900000};
+    for (const auto delay : retries) CHECK(catalog_retry.complete(false) == delay);
+    CHECK(catalog_retry.failures() == 5);
+    for (unsigned i = 0; i < 1000; ++i) CHECK(catalog_retry.complete(false) == 900000);
+    CHECK(catalog_retry.failures() == 5);
+    CHECK(catalog_retry.complete(true) == 900000 && catalog_retry.failures() == 0);
+    CHECK(catalog_retry.complete(false) == 60000 && catalog_retry.failures() == 1);
+    catalog_retry.reset(); // A newly selected room starts promptly.
+    CHECK(catalog_retry.failures() == 0 && catalog_retry.complete(false) == 60000);
     for (const auto value : {"close", "CLOSE", " keep-alive,\tClose ", ",,close,,"})
         CHECK(forearm::emote_connection_close(value));
     for (const auto value : {"", "keep-alive", "disclose", "close-ish", "close keep-alive", ", ,"})

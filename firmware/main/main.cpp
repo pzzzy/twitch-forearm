@@ -401,6 +401,7 @@ void status(cJSON* response) {
     metric(cache,"requested",em.requested);metric(cache,"ready",em.ready);
     metric(cache,"failed",em.failed);metric(cache,"rejected",em.rejected);
     metric(cache,"downloads",em.downloads);metric(cache,"bytes",em.bytes);metric(cache,"decoded_bytes",em.decoded_bytes);
+    metric(cache,"decoded_budget_bytes",em.decoded_budget_bytes);
     metric(cache,"transport_connections",em.transport_connections);
     metric(cache,"transport_reuses",em.transport_reuses);
     metric(cache,"transport_closes",em.transport_closes);
@@ -413,6 +414,10 @@ void status(cJSON* response) {
     metric(cache,"catalog_entries",em.catalog_entries);metric(cache,"catalog_global_entries",em.catalog_global_entries);
     metric(cache,"catalog_channel_entries",em.catalog_channel_entries);metric(cache,"catalog_fetches",em.catalog_fetches);
     metric(cache,"catalog_failures",em.catalog_failures);metric(cache,"catalog_truncated",em.catalog_truncated);
+    flag(cache,"catalog_active",em.catalog_active);
+    metric(cache,"last_catalog_ms",em.last_catalog_ms);metric(cache,"max_catalog_ms",em.max_catalog_ms);
+    metric(cache,"catalog_retry_delay_ms",em.catalog_retry_delay_ms);
+    metric(cache,"catalog_consecutive_failures",em.catalog_consecutive_failures);
     flag(cache,"catalog_ready",em.catalog_ready);flag(cache,"catalog_channel_matched",em.catalog_channel_matched);
     metric(ui,"emote_rows",u.emote_rows);metric(ui,"visible_emote_images",u.visible_emote_images);
     auto fixtures=cJSON_AddObjectToObject(response,"fixtures");

@@ -1,10 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.6.1-beta.1 — hardware beta
 
 - Request images as their emotes become visible and reduce the wait between downloads.
-- Render dense emote messages across wrapped lines, including repeated copies of the same asset.
+- Render up to 80 inline emotes per message across wrapped lines. Repeated occurrences share their decoded asset.
 - Match cached sender labels to their current width when badges change.
+- Keep more frequently used art in the 1 MiB decoded cache and back off after catalog refresh failures.
+- Collapse deleted long chat rows while keeping the reader’s scrollback position.
+- Update the bundled public roots and enforce TLS settings in network builds.
 
 ## 0.6.0-beta.1 — hardware-beta candidate
 

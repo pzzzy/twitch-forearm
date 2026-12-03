@@ -14,10 +14,66 @@ import json
 from pathlib import Path
 import re
 import shlex
+import struct
 import subprocess
 
 PROJECT = Path(__file__).resolve().parents[1]
 CATALOG = PROJECT / "LICENSES/firmware-5.3.6/coverage.json"
+CUSTOM_CA_SOURCE = "LICENSES/esp-idf-5.3.6/ca-source/forearm-roots.pem"
+CUSTOM_CA_CONFIG_PATH = "../" + CUSTOM_CA_SOURCE
+CUSTOM_CA_INPUT = "project/" + CUSTOM_CA_SOURCE
+CUSTOM_CA_BUNDLE = "build/esp-idf/mbedtls/x509_crt_bundle"
+
+
+def certificate_bundle_bytes(pem: bytes) -> bytes:
+    """Independently reproduce the pinned ESP-IDF subject/key bundle format.
+
+    Never import or execute a build tree's possibly unreviewed generator. Its
+    exact bytes are separately inventoried and compared with reviewed hashes.
+    """
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
+    except ImportError as error:
+        raise AuditError("certificate verification requires cryptography") from error
+    blocks = re.findall(rb"-----BEGIN CERTIFICATE-----\r?\n.*?-----END CERTIFICATE-----", pem, re.S)
+    if (not blocks or len(blocks) != pem.count(b"-----BEGIN CERTIFICATE-----") or
+            len(blocks) != pem.count(b"-----END CERTIFICATE-----") or len(blocks) > 65535):
+        raise AuditError("certificate source has invalid PEM boundaries")
+    try:
+        certificates = [x509.load_pem_x509_certificate(block) for block in blocks]
+        certificates.sort(key=lambda certificate: certificate.subject.public_bytes())
+        output = bytearray(struct.pack(">H", len(certificates)))
+        for certificate in certificates:
+            subject = certificate.subject.public_bytes()
+            key = certificate.public_key().public_bytes(
+                serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+            output.extend(struct.pack(">HH", len(subject), len(key)))
+            output.extend(subject)
+            output.extend(key)
+    except (ValueError, OverflowError, struct.error) as error:
+        raise AuditError("certificate source could not be encoded") from error
+    return bytes(output)
+
+
+def embedded_certificate_bytes(assembly: str) -> bytes:
+    """Read only the literal-byte representation produced by pinned IDF5.3.6."""
+    matches = re.findall(r"^_binary_x509_crt_bundle_start:[^\n]*\n(.*?)"
+                         r"^\.global _binary_x509_crt_bundle_end\s*$", assembly, re.M | re.S)
+    if len(matches) != 1:
+        raise AuditError("generated certificate assembly has no unique byte payload")
+    output = bytearray()
+    for line in matches[0].splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"\.byte (0x[0-9a-fA-F]{2}(?:, 0x[0-9a-fA-F]{2})*)", line)
+        if not match:
+            raise AuditError("generated certificate assembly has unreviewed directives")
+        output.extend(int(value, 16) for value in match[1].split(", "))
+    lengths = re.findall(r"^x509_crt_bundle_length:\s*\n\.long ([0-9]+)\s*$", assembly, re.M)
+    if len(lengths) != 1 or int(lengths[0]) != len(output):
+        raise AuditError("generated certificate assembly length differs")
+    return bytes(output)
 
 
 def sha256(path: Path) -> str:
@@ -88,6 +144,7 @@ class Inputs:
         self.objects: list[dict] = []
         self.missing: list[str] = []
         self.stage = "build description"
+        self.ca_bundles: list[dict] = []
 
     def normalized(self, path: Path) -> str:
         path = path.resolve()
@@ -110,7 +167,7 @@ class Inputs:
 
     def digest(self, name: str) -> str:
         data = self.paths[name].read_bytes()
-        if name.startswith("build/"):
+        if name.startswith("build/") and name != CUSTOM_CA_BUNDLE:
             # Generated assembly has .incbin absolute build paths. Normalize
             # only approved roots so identical clean builds remain portable.
             for root, marker in ((self.sdk, "<sdk>"), (self.toolchain, "<toolchain>"),
@@ -215,6 +272,61 @@ class Inputs:
                 self.add(path)
                 self.objects.append({"path": name, "image": image})
 
+    def collect_certificates(self, config: str):
+        """Only the reviewed custom-only profile may reference a project PEM."""
+        def enabled(name):
+            return bool(re.search(r"^#define " + re.escape(name) + r"\s+1$", config, re.M))
+
+        bundle = enabled("CONFIG_MBEDTLS_CERTIFICATE_BUNDLE")
+        custom = enabled("CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE")
+        full = enabled("CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL")
+        common = enabled("CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN")
+        deprecated = enabled("CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEPRECATED_LIST")
+        ca = self.sdk / "components/mbedtls/esp_crt_bundle"
+        if bundle:
+            self.add(ca / "gen_crt_bundle.py")
+            if full or common:
+                self.add(ca / "cacrt_all.pem")
+                self.add(ca / "cacrt_local.pem")
+            if common:
+                self.add(ca / "cmn_crt_authorities.csv")
+            if deprecated:
+                self.add(ca / "cacrt_deprecated.pem")
+        if not custom:
+            return
+        paths = re.findall(r"^#define CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE_PATH\s+([^\n]+)$", config, re.M)
+        if (not bundle or full or common or deprecated or
+                not enabled("CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_NONE") or
+                paths != ['"' + CUSTOM_CA_CONFIG_PATH + '"'] or
+                Path(self.description.get("project_path", "")).resolve() != (PROJECT / "firmware").resolve()):
+            self.missing.append("custom certificate source/profile requires separate license review")
+            return
+        source = PROJECT / CUSTOM_CA_SOURCE
+        # Even a symlink to an approved-root file changes the source identity.
+        if source.resolve() != source.absolute():
+            self.missing.append("custom certificate source must be the reviewed regular file")
+            return
+        payload = self.build / "esp-idf/mbedtls/x509_crt_bundle"
+        assembly = self.build / "x509_crt_bundle.S"
+        names = [self.add(path) for path in (source, ca / "gen_crt_bundle.py", payload, assembly)]
+        if any(name not in self.paths for name in names):
+            return
+        expected = certificate_bundle_bytes(source.read_bytes())
+        observed = payload.read_bytes()
+        embedded = embedded_certificate_bytes(assembly.read_text())
+        if expected != observed or observed != embedded:
+            self.missing.append("generated certificate bundle differs from reviewed custom PEM")
+        self.ca_bundles.append({
+            "profile": "forearm-roots-custom-only",
+            "source": {"path": names[0], "sha256": self.digest(names[0])},
+            "generator": {"path": names[1], "sha256": self.digest(names[1])},
+            "payload": {"path": names[2], "sha256": self.digest(names[2])},
+            "embedded_source": {"path": names[3], "sha256": self.digest(names[3])},
+            "expected_payload_sha256": hashlib.sha256(expected).hexdigest(),
+            "certificate_count": struct.unpack_from(">H", expected)[0],
+            "verified": expected == observed == embedded,
+        })
+
     def collect(self):
         version = self.description.get("git_revision", "").lstrip("v")
         if version != "5.3.6":
@@ -225,16 +337,7 @@ class Inputs:
         # both the generated payload and every public source input.
         self.stage = "certificate source evidence"
         config = (self.build / "config/sdkconfig.h").read_text()
-        if re.search(r"^#define CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE\s+1$", config, re.M):
-            self.missing.append("custom certificate source requires separate license review")
-        if "#define CONFIG_MBEDTLS_CERTIFICATE_BUNDLE 1" in config:
-            ca = self.sdk / "components/mbedtls/esp_crt_bundle"
-            for filename in ("cacrt_all.pem", "cacrt_local.pem", "gen_crt_bundle.py"):
-                self.add(ca / filename)
-            if "#define CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN 1" in config:
-                self.add(ca / "cmn_crt_authorities.csv")
-            if "#define CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEPRECATED_LIST 1" in config:
-                self.add(ca / "cacrt_deprecated.pem")
+        self.collect_certificates(config)
         return self
 
 
@@ -271,6 +374,12 @@ def audit(inputs: Inputs, catalog: dict) -> dict:
         if not path.is_file() or sha256(path) != record["sha256"]:
             missing.append("license evidence missing/changed: " + record["path"])
     license_files.update(record["path"] for record in catalog["license_files"])
+    if CUSTOM_CA_INPUT in inputs.paths:
+        evidence = {record["path"]: record for record in catalog["license_files"]}
+        for name in (CUSTOM_CA_SOURCE, "LICENSES/firmware-5.3.6/MPL-2.0.txt"):
+            if name not in evidence:
+                missing.append("custom certificate license evidence missing: " + name)
+            license_files.add(name)
     application = inputs.build / inputs.description["app_bin"]
     bootloader = inputs.build / "bootloader/bootloader.bin"
     for path in (application, bootloader):
@@ -299,7 +408,8 @@ def audit(inputs: Inputs, catalog: dict) -> dict:
         "input_differences": input_differences,
         "reviewed_variants_used": reviewed_variants_used,
         "ca_sources": [{"path": name, "sha256": inputs.digest(name)} for name in sorted(inputs.paths)
-                       if name.endswith(("/cacrt_all.pem", "/cacrt_local.pem", "/cacrt_deprecated.pem"))],
+                       if name.endswith(("/cacrt_all.pem", "/cacrt_local.pem", "/cacrt_deprecated.pem", "/forearm-roots.pem"))],
+        "ca_bundles": getattr(inputs, "ca_bundles", []),
         "license_files": sorted(license_files),
         "missing": sorted(set(missing)),
     }

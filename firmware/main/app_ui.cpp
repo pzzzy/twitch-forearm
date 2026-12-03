@@ -99,6 +99,7 @@ struct Layout {
     std::uint16_t revision = 1;
     std::uint32_t catalog_generation = 0;
     bool presented = false;
+    bool tombstone = false;
 };
 struct Row {
     lv_obj_t *button = nullptr;
@@ -1335,15 +1336,32 @@ void refresh_visible_emotes() {
 }
 
 void release_deleted_emotes() {
+    std::int32_t anchor_top = 0;
+    const auto anchor = first_visible(&anchor_top);
+    const auto anchor_offset = scroll_y - anchor_top;
+    bool resized = false;
     for (std::size_t i = 0; i < layout_count; ++i) {
         const auto *message = store->at(i);
-        if (message && message->deleted) invalidate_sprite(message->sequence);
-        if (layout[i].emotes && message && message->deleted) {
+        if (!message || !message->deleted || layout[i].tombstone) continue;
+        auto &item = layout[i];
+        item.tombstone = true;
+        invalidate_sprite(message->sequence);
+        if (item.emotes) {
             for (auto &row : rows) if (row.sequence == message->sequence) release_row_images(row);
-            heap_caps_free(layout[i].emotes);
-            layout[i].emotes = nullptr;
+            heap_caps_free(item.emotes);
+            item.emotes = nullptr;
             --emote_rows;
         }
+        const auto old_height = item.height;
+        item.height = measure_message(*message, nullptr, &item.author_height);
+        total_height += item.height - old_height;
+        resized |= item.height != old_height;
+        ++item.revision;
+    }
+    if (resized && store->paused() && layout_count) {
+        std::int32_t top = 0;
+        for (std::size_t i = 0; i < anchor; ++i) top += layout[i].height;
+        scroll_y = top + std::min<std::int32_t>(anchor_offset, layout[anchor].height - 1);
     }
 }
 

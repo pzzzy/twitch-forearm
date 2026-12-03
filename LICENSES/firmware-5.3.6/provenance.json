@@ -116,10 +116,15 @@
       "file": "LICENSES/esp-idf-5.3.6/ca-source/cacrt_local.pem",
       "source": "https://raw.githubusercontent.com/espressif/esp-idf/79e3454c68248bd7d881721c9b2e94561378a8ce/components/mbedtls/esp_crt_bundle/cacrt_local.pem",
       "sha256": "690c99f557fa8058c34f4c690cc7d306690002fd26e570571949fe5adae3b1cd"
+    },
+    {
+      "file": "LICENSES/esp-idf-5.3.6/ca-source/forearm-roots.pem",
+      "source": "https://raw.githubusercontent.com/espressif/esp-idf/185d88c1d304b3308282a8808a05aa7c21ffd8ce/components/mbedtls/esp_crt_bundle/cacrt_all.pem",
+      "sha256": "fa0df1a0f27229fc469ca1bc3a63c846acb6516d015d134deda55ea9dca44319"
     }
   ],
   "sdk_commit": "79e3454c68248bd7d881721c9b2e94561378a8ce",
-  "ca_source_license": "Mozilla cacrt_all.pem: MPL-2.0; Espressif cacrt_local.pem supplement: SDK Apache-2.0 default. Exact unmodified source supplied.",
+  "ca_source_license": "forearm-roots.pem is Espressif's updated Mozilla cacrt_all.pem (MPL-2.0), supplied unmodified. The SDK-default Mozilla PEM and Apache-2.0 Espressif supplement are retained for historical audit coverage.",
   "sdk_submodule_sources": [
     {
       "path": "components/json/cJSON",

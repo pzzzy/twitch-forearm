@@ -8,6 +8,25 @@
 // Worker-owned policy, kept independent of ESP-IDF so clock/network/response
 // transitions can be exercised without a device or real CDN requests.
 namespace forearm {
+// A failed provider refresh must not repeatedly refetch both catalogs every
+// minute during a long stream. Successful complete transactions reset this.
+inline std::int64_t emote_catalog_retry_ms(unsigned failures) {
+    constexpr std::int64_t delays[] = {60000, 120000, 240000, 480000, 900000};
+    return delays[std::min<unsigned>(failures ? failures - 1 : 0, 4)];
+}
+class EmoteCatalogRetry {
+public:
+    std::int64_t complete(bool success) {
+        if (success) reset();
+        else if (failures_ < 5) ++failures_;
+        return success ? 900000 : emote_catalog_retry_ms(failures_);
+    }
+    void reset() { failures_ = 0; }
+    unsigned failures() const { return failures_; }
+private:
+    unsigned failures_ = 0;
+};
+
 inline bool emote_connection_close(std::string_view value) {
     while (!value.empty()) {
         const auto comma = value.find(',');
